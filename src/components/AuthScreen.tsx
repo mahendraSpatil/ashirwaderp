@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Stethoscope,
   Activity,
@@ -24,9 +24,86 @@ import {
   Building2,
   Heart,
   Target,
+  ChevronDown,
 } from 'lucide-react';
 import type { Role } from '@/types';
 import { useAuth } from '@/services/AuthContext';
+
+// ─── Interactive Hooks (landing page only) ───────────────────────────
+
+/** Tracks mouse position relative to an element, returns -1 to 1 normalized coords */
+function useMouseParallax() {
+  const ref = useRef<HTMLDivElement>(null);
+  const [coords, setCoords] = useState({ x: 0, y: 0 });
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const handleMove = (e: MouseEvent) => {
+      const rect = el.getBoundingClientRect();
+      const x = ((e.clientX - rect.left) / rect.width - 0.5) * 2;
+      const y = ((e.clientY - rect.top) / rect.height - 0.5) * 2;
+      setCoords({ x, y });
+    };
+    el.addEventListener('mousemove', handleMove);
+    return () => el.removeEventListener('mousemove', handleMove);
+  }, []);
+
+  return { ref, coords };
+}
+
+/** Scroll-triggered reveal — fades/slides element in when it enters viewport */
+function useScrollReveal<T extends HTMLElement>(threshold = 0.15) {
+  const ref = useRef<T>(null);
+  const [revealed, setRevealed] = useState(false);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (entry.isIntersecting) {
+          setRevealed(true);
+          observer.disconnect();
+        }
+      },
+      { threshold }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [threshold]);
+
+  return { ref, revealed };
+}
+
+/** Interactive 3D tilt on hover — for image showcase cards */
+function useTilt(intensity = 8) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [style, setStyle] = useState<React.CSSProperties>({});
+
+  const handleMove = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    const el = ref.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const x = (e.clientX - rect.left) / rect.width;
+    const y = (e.clientY - rect.top) / rect.height;
+    const rotateX = (y - 0.5) * -intensity;
+    const rotateY = (x - 0.5) * intensity;
+    setStyle({
+      transform: `perspective(600px) rotateX(${rotateX}deg) rotateY(${rotateY}deg) scale(1.02)`,
+      transition: 'transform 0.15s ease-out',
+    });
+  }, [intensity]);
+
+  const handleLeave = useCallback(() => {
+    setStyle({
+      transform: 'perspective(600px) rotateX(0) rotateY(0) scale(1)',
+      transition: 'transform 0.5s cubic-bezier(0.25, 1, 0.5, 1)',
+    });
+  }, []);
+
+  return { ref, style, handleMove, handleLeave };
+}
 
 const roleCards: {
   role: Role;
@@ -157,6 +234,24 @@ export default function AuthScreen() {
 
   const { ref: statsRef, inView: statsInView } = useInView<HTMLDivElement>();
 
+  // Interactive hooks for the landing page
+  const heroParallax = useMouseParallax();
+  const { ref: featuresRevealRef, revealed: featuresRevealed } = useScrollReveal<HTMLDivElement>();
+  const { ref: workflowRevealRef, revealed: workflowRevealed } = useScrollReveal<HTMLDivElement>();
+  const { ref: showcaseRevealRef, revealed: showcaseRevealed } = useScrollReveal<HTMLDivElement>();
+  const { ref: ctaRevealRef, revealed: ctaRevealed } = useScrollReveal<HTMLDivElement>();
+  const tilt1 = useTilt(10);
+  const tilt2 = useTilt(10);
+  const tilt3 = useTilt(10);
+
+  // Nav scroll shadow
+  const [scrolled, setScrolled] = useState(false);
+  useEffect(() => {
+    const handleScroll = () => setScrolled(window.scrollY > 20);
+    window.addEventListener('scroll', handleScroll, { passive: true });
+    return () => window.removeEventListener('scroll', handleScroll);
+  }, []);
+
   const [statusMessage, setStatusMessage] = useState(blockchainStatusMessages[0]);
   useEffect(() => {
     let idx = 0;
@@ -274,9 +369,9 @@ export default function AuthScreen() {
   if (mode === 'landing') {
     return (
       <div key="landing" className="min-h-screen bg-beige-50 page-transition">
-        {/* Nav */}
-        <nav className="sticky top-0 z-50 px-4 sm:px-6 pt-4">
-          <div className="glass-nav rounded-2xl shadow-soft px-5 py-3 flex items-center justify-between max-w-7xl mx-auto">
+        {/* Nav — gains subtle shadow on scroll */}
+        <nav className={`sticky top-0 z-50 px-4 sm:px-6 pt-4 transition-all duration-300 ${scrolled ? 'pt-2' : 'pt-4'}`}>
+          <div className={`glass-nav rounded-2xl px-5 py-3 flex items-center justify-between max-w-7xl mx-auto transition-shadow duration-300 ${scrolled ? 'shadow-glass' : 'shadow-soft'}`}>
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-xl bg-terracotta-500 flex items-center justify-center shadow-soft">
                 <span className="font-serif text-white text-xl font-semibold">A</span>
@@ -287,6 +382,7 @@ export default function AuthScreen() {
               </div>
             </div>
             <div className="flex items-center gap-6">
+              <a href="#features" className="hidden sm:block text-sm text-ink-500 hover:text-terracotta-500 transition-colors">Features</a>
               <a href="#about" className="hidden sm:block text-sm text-ink-500 hover:text-terracotta-500 transition-colors">About Us</a>
               <button
                 onClick={() => setMode('select')}
@@ -299,13 +395,23 @@ export default function AuthScreen() {
           </div>
         </nav>
 
-        {/* Hero */}
-        <section className="relative overflow-hidden px-4 sm:px-6 pt-16 pb-24">
-          <div className="absolute top-0 -left-20 w-96 h-96 bg-terracotta-200/20 rounded-full blur-3xl animate-float-slow" />
-          <div className="absolute bottom-0 -right-20 w-96 h-96 bg-sage-200/20 rounded-full blur-3xl animate-float" />
-          <div className="absolute top-1/3 left-1/2 w-72 h-72 bg-terracotta-100/10 rounded-full blur-3xl" />
+        {/* Hero — full viewport with mouse-tracking parallax */}
+        <section ref={heroParallax.ref} className="relative overflow-hidden px-4 sm:px-6 min-h-[92vh] flex items-center">
+          {/* Parallax background blobs — shift with mouse */}
+          <div
+            className="absolute top-0 -left-20 w-96 h-96 bg-terracotta-200/20 rounded-full blur-3xl animate-float-slow"
+            style={{ transform: `translate(${heroParallax.coords.x * -20}px, ${heroParallax.coords.y * -15}px)` }}
+          />
+          <div
+            className="absolute bottom-0 -right-20 w-96 h-96 bg-sage-200/20 rounded-full blur-3xl animate-float"
+            style={{ transform: `translate(${heroParallax.coords.x * 25}px, ${heroParallax.coords.y * 20}px)` }}
+          />
+          <div
+            className="absolute top-1/3 left-1/2 w-72 h-72 bg-terracotta-100/10 rounded-full blur-3xl"
+            style={{ transform: `translate(${heroParallax.coords.x * -10}px, ${heroParallax.coords.y * -10}px)` }}
+          />
 
-          <div className="relative z-10 max-w-7xl mx-auto grid lg:grid-cols-2 gap-12 items-center">
+          <div className="relative z-10 max-w-7xl mx-auto grid lg:grid-cols-2 gap-12 items-center w-full">
             <div className="animate-fade-in">
               <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-sage-50 border border-sage-100 mb-6">
                 <span className="w-2 h-2 rounded-full bg-sage-500 animate-pulse" />
@@ -325,16 +431,17 @@ export default function AuthScreen() {
               <div className="flex flex-wrap gap-4">
                 <button
                   onClick={() => setMode('select')}
-                  className="btn-terracotta px-7 py-3.5 flex items-center gap-2 text-base"
+                  className="btn-terracotta px-7 py-3.5 flex items-center gap-2 text-base group"
                 >
                   Enter the Portal
-                  <ArrowRight className="w-5 h-5" strokeWidth={1.5} />
+                  <ArrowRight className="w-5 h-5 group-hover:translate-x-1 transition-transform" strokeWidth={1.5} />
                 </button>
                 <a
                   href="#features"
-                  className="btn-ghost px-7 py-3.5 flex items-center gap-2 text-base border border-beige-200"
+                  className="btn-ghost px-7 py-3.5 flex items-center gap-2 text-base border border-beige-200 group"
                 >
                   Explore Features
+                  <ChevronDown className="w-4 h-4 group-hover:translate-y-0.5 transition-transform" strokeWidth={1.5} />
                 </a>
               </div>
 
@@ -355,8 +462,15 @@ export default function AuthScreen() {
               </div>
             </div>
 
-            {/* Hero image with floating cards */}
-            <div className="relative animate-fade-in" style={{ animationDelay: '200ms' }}>
+            {/* Hero image with floating cards — parallax shift on mouse */}
+            <div
+              className="relative animate-fade-in"
+              style={{
+                animationDelay: '200ms',
+                transform: `translate(${heroParallax.coords.x * 8}px, ${heroParallax.coords.y * 6}px)`,
+                transition: 'transform 0.3s ease-out',
+              }}
+            >
               <div className="relative rounded-3xl overflow-hidden shadow-glass">
                 <img
                   src={heroImage}
@@ -366,8 +480,14 @@ export default function AuthScreen() {
                 <div className="absolute inset-0 bg-gradient-to-t from-ink-900/30 via-transparent to-transparent" />
               </div>
 
-              {/* Floating stat card */}
-              <div className="absolute -bottom-6 -left-6 glass rounded-2xl p-5 shadow-soft animate-float">
+              {/* Floating stat card — inverse parallax for depth */}
+              <div
+                className="absolute -bottom-6 -left-6 glass rounded-2xl p-5 shadow-soft animate-float"
+                style={{
+                  transform: `translate(${heroParallax.coords.x * -12}px, ${heroParallax.coords.y * -8}px)`,
+                  transition: 'transform 0.4s ease-out',
+                }}
+              >
                 <div className="flex items-center gap-3">
                   <div className="w-12 h-12 rounded-xl bg-sage-50 flex items-center justify-center">
                     <HeartPulse className="w-6 h-6 text-sage-500" strokeWidth={1.5} />
@@ -379,8 +499,14 @@ export default function AuthScreen() {
                 </div>
               </div>
 
-              {/* Floating blockchain card */}
-              <div className="absolute -top-4 -right-4 glass rounded-2xl p-4 shadow-soft animate-float-slow">
+              {/* Floating blockchain card — inverse parallax */}
+              <div
+                className="absolute -top-4 -right-4 glass rounded-2xl p-4 shadow-soft animate-float-slow"
+                style={{
+                  transform: `translate(${heroParallax.coords.x * -15}px, ${heroParallax.coords.y * -10}px)`,
+                  transition: 'transform 0.4s ease-out',
+                }}
+              >
                 <div className="flex items-center gap-2">
                   <div className="relative">
                     <div className="w-3 h-3 rounded-full bg-terracotta-500" />
@@ -391,10 +517,38 @@ export default function AuthScreen() {
               </div>
             </div>
           </div>
+
+          {/* Scroll hint */}
+          <div className="absolute bottom-8 left-1/2 -translate-x-1/2 flex flex-col items-center gap-2 animate-fade-in" style={{ animationDelay: '1s' }}>
+            <span className="text-xs text-ink-400 font-medium tracking-wider uppercase">Scroll</span>
+            <ChevronDown className="w-4 h-4 text-ink-300 animate-float" strokeWidth={1.5} />
+          </div>
+        </section>
+
+        {/* Scrolling trust marquee */}
+        <section className="overflow-hidden py-4 bg-white border-y border-beige-200">
+          <div className="animate-marquee whitespace-nowrap flex items-center gap-12">
+            {[...Array(2)].map((_, rep) => (
+              <div key={rep} className="flex items-center gap-12 shrink-0">
+                <span className="text-sm text-ink-400 font-medium flex items-center gap-2"><ShieldCheck className="w-4 h-4 text-sage-400" strokeWidth={1.5} />SHA-256 Immutable Ledger</span>
+                <span className="text-ink-200">·</span>
+                <span className="text-sm text-ink-400 font-medium flex items-center gap-2"><Blocks className="w-4 h-4 text-terracotta-300" strokeWidth={1.5} />18,432 Blocks Sealed</span>
+                <span className="text-ink-200">·</span>
+                <span className="text-sm text-ink-400 font-medium flex items-center gap-2"><FileCheck className="w-4 h-4 text-sage-400" strokeWidth={1.5} />Merkle-Root Verified</span>
+                <span className="text-ink-200">·</span>
+                <span className="text-sm text-ink-400 font-medium flex items-center gap-2"><Lock className="w-4 h-4 text-terracotta-300" strokeWidth={1.5} />PCPNDT Vault Locked</span>
+                <span className="text-ink-200">·</span>
+                <span className="text-sm text-ink-400 font-medium flex items-center gap-2"><Zap className="w-4 h-4 text-sage-400" strokeWidth={1.5} />Smart Priority Queue</span>
+                <span className="text-ink-200">·</span>
+                <span className="text-sm text-ink-400 font-medium flex items-center gap-2"><TrendingUp className="w-4 h-4 text-terracotta-300" strokeWidth={1.5} />AI Demand Forecast</span>
+                <span className="text-ink-200">·</span>
+              </div>
+            ))}
+          </div>
         </section>
 
         {/* Stats bar */}
-        <section ref={statsRef} className="px-4 sm:px-6 py-16 bg-white border-y border-beige-200">
+        <section ref={statsRef} className="px-4 sm:px-6 py-16 bg-white border-b border-beige-200">
           <div className="max-w-7xl mx-auto grid grid-cols-2 lg:grid-cols-4 gap-8">
             {stats.map((stat, idx) => (
               <StatCounter key={stat.label} {...stat} inView={statsInView} delay={idx * 150} />
@@ -402,11 +556,11 @@ export default function AuthScreen() {
           </div>
         </section>
 
-        {/* Features */}
+        {/* Features — scroll-triggered staggered reveal */}
         <section id="features" className="px-4 sm:px-6 py-24">
-          <div className="max-w-7xl mx-auto">
-            <div className="text-center mb-16">
-                <p className="text-terracotta-500 font-medium text-sm uppercase tracking-wider mb-3">Why Ashirwad ERP</p>
+          <div ref={featuresRevealRef} className="max-w-7xl mx-auto">
+            <div className={`text-center mb-16 transition-all duration-700 ${featuresRevealed ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-8'}`}>
+              <p className="text-terracotta-500 font-medium text-sm uppercase tracking-wider mb-3">Why Ashirwad ERP</p>
               <h2 className="font-serif text-4xl md:text-5xl text-ink-900 mb-4">
                 Built for high-trust maternity care
               </h2>
@@ -420,13 +574,17 @@ export default function AuthScreen() {
               {features.map((f, idx) => (
                 <div
                   key={f.title}
-                  className="card card-hover p-8 animate-fade-in"
-                  style={{ animationDelay: `${idx * 100}ms` }}
+                  className={`card card-hover preserve-3d p-8 transition-all duration-700 ${
+                    featuresRevealed
+                      ? 'opacity-100 translate-y-0'
+                      : idx % 2 === 0 ? 'opacity-0 -translate-x-8' : 'opacity-0 translate-x-8'
+                  }`}
+                  style={{ transitionDelay: featuresRevealed ? `${idx * 120}ms` : '0ms' }}
                 >
-                  <div className={`w-14 h-14 rounded-2xl ${f.bg} flex items-center justify-center mb-5`}>
+                  <div className={`w-14 h-14 rounded-2xl ${f.bg} flex items-center justify-center mb-5 content-pop shadow-soft`}>
                     <f.icon className={`w-7 h-7 ${f.color}`} strokeWidth={1.5} />
                   </div>
-                  <h3 className="font-serif text-2xl text-ink-900 mb-3">{f.title}</h3>
+                  <h3 className="font-serif text-2xl text-ink-900 mb-3 content-pop">{f.title}</h3>
                   <p className="text-ink-500 leading-relaxed">{f.desc}</p>
                 </div>
               ))}
@@ -434,10 +592,10 @@ export default function AuthScreen() {
           </div>
         </section>
 
-        {/* Workflow */}
+        {/* Workflow — staggered reveal from bottom */}
         <section className="px-4 sm:px-6 py-24 bg-white border-y border-beige-200">
-          <div className="max-w-7xl mx-auto">
-            <div className="text-center mb-16">
+          <div ref={workflowRevealRef} className="max-w-7xl mx-auto">
+            <div className={`text-center mb-16 transition-all duration-700 ${workflowRevealed ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-8'}`}>
               <p className="text-sage-500 font-medium text-sm uppercase tracking-wider mb-3">The Workflow</p>
               <h2 className="font-serif text-4xl md:text-5xl text-ink-900 mb-4">
                 From triage to sealed — in minutes
@@ -446,13 +604,17 @@ export default function AuthScreen() {
 
             <div className="grid md:grid-cols-4 gap-6">
               {workflowSteps.map((s, idx) => (
-                <div key={s.step} className="relative animate-fade-in" style={{ animationDelay: `${idx * 120}ms` }}>
+                <div
+                  key={s.step}
+                  className={`relative transition-all duration-700 ${workflowRevealed ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-12'}`}
+                  style={{ transitionDelay: workflowRevealed ? `${idx * 150}ms` : '0ms' }}
+                >
                   {idx < workflowSteps.length - 1 && (
                     <div className="hidden md:block absolute top-8 left-[60%] w-full h-px bg-beige-200" />
                   )}
-                  <div className="relative">
-                    <div className="w-16 h-16 rounded-2xl bg-beige-50 flex items-center justify-center mb-4 relative z-10">
-                      <s.icon className={`w-7 h-7 ${s.color}`} strokeWidth={1.5} />
+                  <div className="relative group">
+                    <div className="w-16 h-16 rounded-2xl bg-beige-50 flex items-center justify-center mb-4 relative z-10 group-hover:bg-terracotta-50 transition-colors duration-300">
+                      <s.icon className={`w-7 h-7 ${s.color} group-hover:scale-110 transition-transform duration-300`} strokeWidth={1.5} />
                     </div>
                     <span className="font-mono text-xs text-ink-300 font-semibold">{s.step}</span>
                     <h3 className="font-serif text-xl text-ink-900 mt-1 mb-1">{s.title}</h3>
@@ -464,56 +626,51 @@ export default function AuthScreen() {
           </div>
         </section>
 
-        {/* Image showcase */}
+        {/* Image showcase — interactive tilt on hover */}
         <section className="px-4 sm:px-6 py-24">
-          <div className="max-w-7xl mx-auto grid md:grid-cols-3 gap-6">
-            <div className="rounded-3xl overflow-hidden shadow-soft group cursor-pointer">
-              <div className="relative h-72 overflow-hidden">
-                <img src={ultrasoundImage} alt="Ultrasound scan" className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500" />
-                <div className="absolute inset-0 bg-gradient-to-t from-ink-900/60 to-transparent" />
-                <div className="absolute bottom-4 left-4 right-4">
-                  <div className="flex items-center gap-2 mb-1">
-                    <ScanLine className="w-4 h-4 text-white" strokeWidth={1.5} />
-                    <span className="text-xs text-white/80 font-medium">PCPNDT Vault</span>
+          <div ref={showcaseRevealRef} className="max-w-7xl mx-auto grid md:grid-cols-3 gap-6">
+            {[
+              { img: ultrasoundImage, alt: 'Ultrasound scan', icon: ScanLine, label: 'PCPNDT Vault', title: 'Hash-locked scans', tilt: tilt1 },
+              { img: nurseImage, alt: 'Nurse checking blood pressure', icon: Activity, label: 'Smart Triage', title: 'Auto-prioritized queue', tilt: tilt2 },
+              { img: pharmacyImage, alt: 'Pharmacy medication', icon: Pill, label: 'FIFO Dispensing', title: '3-step lock', tilt: tilt3 },
+            ].map((item, idx) => (
+              <div
+                key={item.label}
+                ref={item.tilt.ref}
+                onMouseMove={item.tilt.handleMove}
+                onMouseLeave={item.tilt.handleLeave}
+                style={{
+                  ...item.tilt.style,
+                  transitionDelay: showcaseRevealed ? `${idx * 120}ms` : '0ms',
+                }}
+                className={`rounded-3xl overflow-hidden shadow-soft cursor-pointer transition-all duration-700 ${
+                  showcaseRevealed ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-12'
+                }`}
+              >
+                <div className="relative h-72 overflow-hidden">
+                  <img src={item.img} alt={item.alt} className="w-full h-full object-cover hover:scale-105 transition-transform duration-500" />
+                  <div className="absolute inset-0 bg-gradient-to-t from-ink-900/60 to-transparent" />
+                  <div className="absolute bottom-4 left-4 right-4">
+                    <div className="flex items-center gap-2 mb-1">
+                      <item.icon className="w-4 h-4 text-white" strokeWidth={1.5} />
+                      <span className="text-xs text-white/80 font-medium">{item.label}</span>
+                    </div>
+                    <p className="text-white font-serif text-lg">{item.title}</p>
                   </div>
-                  <p className="text-white font-serif text-lg">Hash-locked scans</p>
                 </div>
               </div>
-            </div>
-
-            <div className="rounded-3xl overflow-hidden shadow-soft group cursor-pointer">
-              <div className="relative h-72 overflow-hidden">
-                <img src={nurseImage} alt="Nurse checking blood pressure" className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500" />
-                <div className="absolute inset-0 bg-gradient-to-t from-ink-900/60 to-transparent" />
-                <div className="absolute bottom-4 left-4 right-4">
-                  <div className="flex items-center gap-2 mb-1">
-                    <Activity className="w-4 h-4 text-white" strokeWidth={1.5} />
-                    <span className="text-xs text-white/80 font-medium">Smart Triage</span>
-                  </div>
-                  <p className="text-white font-serif text-lg">Auto-prioritized queue</p>
-                </div>
-              </div>
-            </div>
-
-            <div className="rounded-3xl overflow-hidden shadow-soft group cursor-pointer">
-              <div className="relative h-72 overflow-hidden">
-                <img src={pharmacyImage} alt="Pharmacy medication" className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500" />
-                <div className="absolute inset-0 bg-gradient-to-t from-ink-900/60 to-transparent" />
-                <div className="absolute bottom-4 left-4 right-4">
-                  <div className="flex items-center gap-2 mb-1">
-                    <Pill className="w-4 h-4 text-white" strokeWidth={1.5} />
-                    <span className="text-xs text-white/80 font-medium">FIFO Dispensing</span>
-                  </div>
-                  <p className="text-white font-serif text-lg">3-step lock</p>
-                </div>
-              </div>
-            </div>
+            ))}
           </div>
         </section>
 
-        {/* CTA */}
+        {/* CTA — scroll-reveal with scale */}
         <section className="px-4 sm:px-6 py-24">
-          <div className="max-w-4xl mx-auto text-center relative overflow-hidden rounded-3xl bg-gradient-to-br from-terracotta-500 to-terracotta-600 p-16 shadow-soft">
+          <div
+            ref={ctaRevealRef}
+            className={`max-w-4xl mx-auto text-center relative overflow-hidden rounded-3xl bg-gradient-to-br from-terracotta-500 to-terracotta-600 p-16 shadow-soft transition-all duration-700 ${
+              ctaRevealed ? 'opacity-100 scale-100' : 'opacity-0 scale-95'
+            }`}
+          >
             <div className="absolute top-0 right-0 w-64 h-64 bg-white/10 rounded-full blur-3xl" />
             <div className="absolute bottom-0 left-0 w-64 h-64 bg-white/5 rounded-full blur-3xl" />
             <div className="relative z-10">
@@ -524,10 +681,10 @@ export default function AuthScreen() {
               </p>
               <button
                 onClick={() => setMode('select')}
-                className="bg-white text-terracotta-600 px-8 py-3.5 rounded-xl font-medium hover:bg-beige-50 transition-colors inline-flex items-center gap-2 text-base shadow-soft"
+                className="bg-white text-terracotta-600 px-8 py-3.5 rounded-xl font-medium hover:bg-beige-50 transition-all inline-flex items-center gap-2 text-base shadow-soft group hover:shadow-glass hover:scale-105"
               >
                 Choose Your Portal
-                <ArrowRight className="w-5 h-5" strokeWidth={1.5} />
+                <ArrowRight className="w-5 h-5 group-hover:translate-x-1 transition-transform" strokeWidth={1.5} />
               </button>
             </div>
           </div>
@@ -649,29 +806,29 @@ export default function AuthScreen() {
 
             {/* Value pillars */}
             <div className="grid md:grid-cols-3 gap-6 mt-12">
-              <div className="card p-6 flex items-start gap-4">
-                <div className="w-12 h-12 rounded-xl bg-terracotta-50 flex items-center justify-center flex-shrink-0">
+              <div className="card card-hover preserve-3d p-6 flex items-start gap-4">
+                <div className="w-12 h-12 rounded-xl bg-terracotta-50 flex items-center justify-center flex-shrink-0 content-pop shadow-soft">
                   <Heart className="w-6 h-6 text-terracotta-500" strokeWidth={1.5} />
                 </div>
-                <div>
+                <div className="content-pop">
                   <h4 className="font-serif text-lg text-ink-900 mb-1">Compassionate Care</h4>
                   <p className="text-sm text-ink-500">Every patient treated with dignity and warmth.</p>
                 </div>
               </div>
-              <div className="card p-6 flex items-start gap-4">
-                <div className="w-12 h-12 rounded-xl bg-sage-50 flex items-center justify-center flex-shrink-0">
+              <div className="card card-hover preserve-3d p-6 flex items-start gap-4">
+                <div className="w-12 h-12 rounded-xl bg-sage-50 flex items-center justify-center flex-shrink-0 content-pop shadow-soft">
                   <Target className="w-6 h-6 text-sage-500" strokeWidth={1.5} />
                 </div>
-                <div>
+                <div className="content-pop">
                   <h4 className="font-serif text-lg text-ink-900 mb-1">Clinical Excellence</h4>
                   <p className="text-sm text-ink-500">Evidence-based protocols, continuously refined.</p>
                 </div>
               </div>
-              <div className="card p-6 flex items-start gap-4">
-                <div className="w-12 h-12 rounded-xl bg-terracotta-50 flex items-center justify-center flex-shrink-0">
+              <div className="card card-hover preserve-3d p-6 flex items-start gap-4">
+                <div className="w-12 h-12 rounded-xl bg-terracotta-50 flex items-center justify-center flex-shrink-0 content-pop shadow-soft">
                   <Building2 className="w-6 h-6 text-terracotta-500" strokeWidth={1.5} />
                 </div>
-                <div>
+                <div className="content-pop">
                   <h4 className="font-serif text-lg text-ink-900 mb-1">Trusted Legacy</h4>
                   <p className="text-sm text-ink-500">Two decades of trusted maternity service.</p>
                 </div>
@@ -734,18 +891,18 @@ export default function AuthScreen() {
                 <button
                   key={role}
                   onClick={() => handleSelectRole(role)}
-                  className="glass rounded-2xl p-8 text-left card-hover shadow-glass group animate-fade-in"
+                  className="glass rounded-2xl p-8 text-left card-hover preserve-3d shadow-glass group animate-fade-in"
                   style={{ animationDelay: `${idx * 80}ms` }}
                 >
-                  <div className={`w-14 h-14 rounded-2xl ${bg} flex items-center justify-center mb-6 shadow-soft group-hover:bg-terracotta-500 transition-colors duration-300`}>
+                  <div className={`w-14 h-14 rounded-2xl ${bg} flex items-center justify-center mb-6 shadow-soft group-hover:bg-terracotta-500 transition-colors duration-300 content-pop`}>
                     <Icon
                       className={`w-7 h-7 ${color} group-hover:text-white transition-colors duration-300`}
                       strokeWidth={1.5}
                     />
                   </div>
-                  <h3 className="font-serif text-2xl text-ink-900 mb-1">{title}</h3>
-                  <p className="text-ink-500 text-sm mb-6">{subtitle}</p>
-                  <div className="flex items-center gap-2 text-terracotta-500 text-sm font-medium">
+                  <h3 className="font-serif text-2xl text-ink-900 mb-1 content-pop">{title}</h3>
+                  <p className="text-ink-500 text-sm mb-6 content-pop">{subtitle}</p>
+                  <div className="flex items-center gap-2 text-terracotta-500 text-sm font-medium content-pop">
                     <span>Sign in</span>
                     <ArrowRight className="w-4 h-4 group-hover:translate-x-1 transition-transform duration-300" />
                   </div>
@@ -792,11 +949,11 @@ export default function AuthScreen() {
               )}
             </div>
 
-            <div className="glass rounded-3xl p-8 shadow-glass">
-              <h2 className="font-serif text-3xl text-ink-900 mb-1">
+            <div className="glass rounded-3xl p-8 shadow-glass card-hover preserve-3d">
+              <h2 className="font-serif text-3xl text-ink-900 mb-1 content-pop">
                 {mode === 'signin' ? 'Sign in' : 'Create account'}
               </h2>
-              <p className="text-ink-500 text-sm mb-6">
+              <p className="text-ink-500 text-sm mb-6 content-pop">
                 {mode === 'signin'
                   ? 'Enter your credentials to access the portal.'
                   : `Register as ${activeRoleCard?.title || 'a staff member'}.`}

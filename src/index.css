@@ -39,11 +39,11 @@
     box-shadow: 0 2px 12px -2px rgba(110, 80, 60, 0.06), 0 1px 3px -1px rgba(110, 80, 60, 0.04);
   }
   .card-hover {
-    transition: transform 0.3s ease, box-shadow 0.3s ease, border-color 0.3s ease;
+    transition: transform 0.4s cubic-bezier(0.25, 1, 0.5, 1), box-shadow 0.4s cubic-bezier(0.25, 1, 0.5, 1), border-color 0.4s ease;
   }
   .card-hover:hover {
-    transform: translateY(-4px);
-    box-shadow: 0 12px 36px -8px rgba(110, 80, 60, 0.12), 0 4px 12px -2px rgba(110, 80, 60, 0.06);
+    transform: translateY(-6px) translateZ(20px) rotateX(2deg) rotateY(-2deg);
+    box-shadow: -12px 20px 40px -10px rgba(110, 80, 60, 0.15), 0 8px 16px -4px rgba(110, 80, 60, 0.08);
     border-color: #E0D9CC;
   }
   .btn-terracotta {
@@ -51,25 +51,36 @@
     color: #FFFFFF;
     border-radius: 0.75rem;
     font-weight: 500;
-    transition: background 0.2s ease, transform 0.15s ease;
+    transition: all 0.2s cubic-bezier(0.34, 1.56, 0.64, 1);
+    box-shadow: 0 4px 0 #6F3E2E, 0 8px 16px rgba(110, 80, 60, 0.15);
+    transform: translateY(0);
   }
   .btn-terracotta:hover {
     background: #8A4E3A;
-    transform: translateY(-1px);
+    transform: translateY(-2px);
+    box-shadow: 0 6px 0 #6F3E2E, 0 12px 20px rgba(110, 80, 60, 0.2);
   }
   .btn-terracotta:active {
-    transform: translateY(0);
+    transform: translateY(4px);
+    box-shadow: 0 0px 0 #6F3E2E, 0 2px 4px rgba(110, 80, 60, 0.1);
   }
   .btn-sage {
     background: #547A5F;
     color: #FFFFFF;
     border-radius: 0.75rem;
     font-weight: 500;
-    transition: background 0.2s ease, transform 0.15s ease;
+    transition: all 0.2s cubic-bezier(0.34, 1.56, 0.64, 1);
+    box-shadow: 0 4px 0 #3A5742, 0 8px 16px rgba(84, 122, 95, 0.15);
+    transform: translateY(0);
   }
   .btn-sage:hover {
     background: #466A51;
-    transform: translateY(-1px);
+    transform: translateY(-2px);
+    box-shadow: 0 6px 0 #3A5742, 0 12px 20px rgba(84, 122, 95, 0.2);
+  }
+  .btn-sage:active {
+    transform: translateY(4px);
+    box-shadow: 0 0px 0 #3A5742, 0 2px 4px rgba(84, 122, 95, 0.1);
   }
   .btn-ghost {
     background: transparent;
@@ -107,6 +118,28 @@
     text-transform: uppercase;
     letter-spacing: 0.06em;
     color: #7D7A75;
+  }
+  
+  /* 3D Utilities */
+  .perspective-container {
+    perspective: 1400px;
+  }
+  .preserve-3d {
+    transform-style: preserve-3d;
+  }
+  .content-pop {
+    transform: translateZ(30px);
+    transition: transform 0.4s cubic-bezier(0.25, 1, 0.5, 1);
+  }
+  .card-hover:hover .content-pop {
+    transform: translateZ(50px);
+  }
+  .content-pop-lg {
+    transform: translateZ(60px);
+    transition: transform 0.4s cubic-bezier(0.25, 1, 0.5, 1);
+  }
+  .card-hover:hover .content-pop-lg {
+    transform: translateZ(90px);
   }
 }
 
