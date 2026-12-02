@@ -6,6 +6,7 @@ dotenv.config();
 import { User } from './models/User.js';
 import { hashPassword } from './utils/auth.js';
 import { Medicine, Batch } from './models/Medicine.js';
+import { StockMovement } from './models/StockMovement.js';
 
 const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/medichain';
 
@@ -16,23 +17,27 @@ const demoUsers = [
   { fullName: 'Meera Krishnan', email: 'admin@medichain.com', role: 'Admin' },
 ];
 
+// rate = ₹ per unit; weeklyUse = typical units dispensed per week (drives the demo dispensing history)
 const demoMedicines = [
-  { 
-    medicineName: 'Labetalol 200mg', 
-    category: 'Antihypertensive', 
-    unit: 'Tablet' 
-  },
-  { 
-    medicineName: 'Oxytocin', 
-    category: 'Uterotonic', 
-    unit: 'Ampoule' 
-  },
-  { 
-    medicineName: 'Folic Acid 5mg', 
-    category: 'Supplement', 
-    unit: 'Tablet' 
-  }
+  { medicineName: 'Labetalol 200mg', category: 'Antihypertensive', unit: 'Tablet', rate: 4, reorderLevel: 60, weeklyUse: 45, trend: 1.5 },
+  { medicineName: 'Oxytocin', category: 'Uterotonic', unit: 'Ampoule', rate: 18, reorderLevel: 20, weeklyUse: 12, trend: 0.4 },
+  { medicineName: 'Folic Acid 5mg', category: 'Supplement', unit: 'Tablet', rate: 1, reorderLevel: 150, weeklyUse: 120, trend: 2 },
+  { medicineName: 'Iron + Folic Acid', category: 'Supplement', unit: 'Tablet', rate: 2, reorderLevel: 150, weeklyUse: 140, trend: -1 },
+  { medicineName: 'Calcium + Vitamin D3', category: 'Supplement', unit: 'Tablet', rate: 3, reorderLevel: 100, weeklyUse: 90, trend: 0.5 },
+  { medicineName: 'Magnesium Sulphate 50%', category: 'Anticonvulsant', unit: 'Ampoule', rate: 25, reorderLevel: 10, weeklyUse: 4, trend: 0.1,
+    // slow mover with a near-expiry batch, so the forecaster has expiry risk to flag
+    nearExpiry: { quantity: 20, days: 21 } },
 ];
+
+// Small deterministic PRNG so every seed run produces the same demo history.
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
 
 function getInitials(name) {
   const parts = name.trim().split(/\s+/);
@@ -66,34 +71,51 @@ async function seed() {
     console.log(`  +  Created ${u.email} (${u.role})`);
   }
 
-  // --- SEED INVENTORY ---
-  console.log('\nClearing old inventory and seeding new custom list...');
-  
+  // --- SEED INVENTORY + 12 WEEKS OF DISPENSING HISTORY (for the AI forecaster) ---
+  console.log('\nClearing old inventory and seeding medicines, batches and dispensing history...');
   await Medicine.deleteMany({});
   await Batch.deleteMany({});
+  await StockMovement.deleteMany({});
 
-  console.log('\nSeeding Inventory...');
+  const DAY = 24 * 60 * 60 * 1000;
+  const now = Date.now();
+  const rand = mulberry32(2026);
   for (const med of demoMedicines) {
-    let medicine = await Medicine.findOne({ medicineName: med.medicineName });
-    
-    if (!medicine) {
-      medicine = await Medicine.create(med);
-      console.log(`  +  Created Medicine Profile: ${med.medicineName}`);
+    const { weeklyUse, trend, nearExpiry, ...profile } = med;
+    const medicine = await Medicine.create(profile);
+    await Medicine.updateOne({ _id: medicine._id }, { $set: { createdAt: new Date(now - 90 * DAY) } });
 
-      await Batch.create({
-        medicine: medicine._id,
-        batchId: `BATCH-${Date.now().toString().slice(-4)}-${Math.floor(Math.random() * 1000)}`,
-        quantity: 150,
-        expiryDate: new Date('2027-12-31') 
-      });
-      console.log(`  +  Added Batch Stock for: ${med.medicineName} (Qty: 150)`);
-    } else {
-      console.log(`  ✓  ${med.medicineName} already exists — skipping`);
+    const prefix = med.medicineName.replace(/[^A-Za-z]/g, '').slice(0, 3).toUpperCase();
+    // Two batches: one expiring in ~5 weeks, one in ~14 months
+    const batches = await Batch.create([
+      { medicine: medicine._id, batchId: `${prefix}-A01`, quantity: nearExpiry?.quantity ?? Math.round(weeklyUse * 1.5), rate: med.rate, expiryDate: new Date(now + (nearExpiry?.days ?? 35) * DAY), supplier: 'MedPlus Distributors' },
+      { medicine: medicine._id, batchId: `${prefix}-B02`, quantity: Math.round(weeklyUse * 2), rate: med.rate, expiryDate: new Date(now + 420 * DAY), supplier: 'Sun Pharma' },
+    ]);
+
+    const rows = [];
+    for (let w = 12; w >= 1; w--) {
+      const expected = Math.max(0, weeklyUse + trend * (12 - w) - trend * 6);
+      // ~3 dispensing events per week with ±25% noise
+      for (let k = 0; k < 3; k++) {
+        const qty = Math.max(1, Math.round((expected / 3) * (0.75 + rand() * 0.5)));
+        rows.push({
+          medicine: medicine._id,
+          medicineName: medicine.medicineName,
+          batch: batches[0]._id,
+          batchId: batches[0].batchId,
+          type: 'dispense',
+          quantity: -qty,
+          at: new Date(now - w * 7 * DAY + (k * 2 + 1) * DAY),
+          by: 'seed',
+        });
+      }
     }
+    await StockMovement.insertMany(rows);
+    console.log(`  +  ${med.medicineName}: 2 batches, ${rows.length} dispensing records`);
   }
 
   // --- SEED FINANCE & FORECAST DATA ---
-  console.log('\nSeeding Dashboard Chart Data...');
+  console.log('\nSeeding demo revenue chart data...');
   await Revenue.deleteMany({});
   await Forecast.deleteMany({});
 
@@ -107,18 +129,8 @@ async function seed() {
     { day: 'Sun', clinicRevenue: 19800, pharmacyRevenue: 14200 },
   ];
 
-  const sampleForecast = [
-    { week: 'W1', currentStock: 850, forecastedDemand: 820 },
-    { week: 'W2', currentStock: 780, forecastedDemand: 850 },
-    { week: 'W3', currentStock: 720, forecastedDemand: 890 },
-    { week: 'W4', currentStock: 950, forecastedDemand: 910 },
-    { week: 'W5', currentStock: 890, forecastedDemand: 940 },
-    { week: 'W6', currentStock: 820, forecastedDemand: 980 },
-  ];
-
   await Revenue.insertMany(sampleRevenue);
-  await Forecast.insertMany(sampleForecast);
-  console.log('  + Added Revenue and Forecast data for Admin charts');
+  console.log('  + Added demo revenue rows (shown until real registry entries exist)');
 
   console.log('\nDone. All demo users, inventory, and charts ready!');
   await mongoose.disconnect();

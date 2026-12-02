@@ -1,5 +1,11 @@
 import { Router } from 'express';
+import crypto from 'crypto';
+import mongoose from 'mongoose';
 import { Prescription } from '../models/Prescription.js';
+import { PharmacyRevenue } from '../models/Finance.js';
+import { requireRole } from '../middleware/auth.js';
+import { deductFifo, StockError } from '../services/stock.js';
+import { logEvent } from '../services/events.js';
 
 const router = Router();
 
@@ -7,59 +13,126 @@ const router = Router();
 router.get('/', async (req, res) => {
   try {
     const filter = {};
-    if (req.query.status) filter.status = req.query.status;
-    const prescriptions = await Prescription.find(filter)
-      .sort({ createdAt: -1 });
+    if (req.query.status) filter.status = String(req.query.status);
+    const prescriptions = await Prescription.find(filter).sort({ createdAt: -1 });
     res.json(prescriptions);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-// POST /api/prescriptions  (Doctor sends e-Rx to pharmacy)
-router.post('/', async (req, res) => {
+// POST /api/prescriptions — doctor sends an e-Rx to the pharmacy (always starts at Pending)
+router.post('/', requireRole('doctor', 'admin'), async (req, res) => {
   try {
+    const { patientId, patientName, upid, medicineName, dosage, instructions } = req.body;
     const rx = await Prescription.create({
-      ...req.body,
-      status: req.body.status || 'Pending',
+      patientId,
+      patientName,
+      upid,
+      medicineName,
+      dosage,
+      instructions,
+      status: 'Pending',
+      prescribedBy: req.user.name,
     });
+    const block = await logEvent(req, {
+      action: `E-Rx sent to pharmacy — ${rx.medicineName} (${rx.dosage}) for ${rx.patientName} (${rx.upid})`,
+      category: 'prescription',
+      entityType: 'prescription',
+      entityId: rx._id,
+      data: { upid: rx.upid, medicineName: rx.medicineName, dosage: rx.dosage, instructions: rx.instructions || '' },
+    });
+    if (block) {
+      rx.blockHash = block.hash;
+      await rx.save();
+    }
     res.status(201).json(rx);
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
 });
 
-// PATCH /api/prescriptions/:id/advance  (3-step lock)
-router.patch('/:id/advance', async (req, res) => {
+async function findRx(id) {
+  if (mongoose.isValidObjectId(id)) {
+    const rx = await Prescription.findById(id);
+    if (rx) return rx;
+  }
+  return Prescription.findOne({ upid: id, status: { $ne: 'Paid_And_Dispensed' } }).sort({ createdAt: 1 });
+}
+
+/**
+ * PATCH /api/prescriptions/:id/advance — the 3-step lock.
+ *   Pending → Approved_Pending_Payment            (pharmacist approves)
+ *   Approved_Pending_Payment → Paid_And_Dispensed (payment taken; stock deducted FIFO; bill created)
+ * Body for the dispense step: { dispenseQuantity, paymentMethod }.
+ * If stock is insufficient the prescription stays where it is (409).
+ */
+router.patch('/:id/advance', requireRole('pharmacist', 'admin'), async (req, res) => {
   try {
-    const isObjectId = /^[0-9a-fA-F]{24}$/.test(req.params.id);
-    const filter = isObjectId ? { _id: req.params.id } : { $or: [{ _id: req.params.id }, { id: req.params.id }] };
-    
-    let rx = null;
-    if (isObjectId) {
-      rx = await Prescription.findById(req.params.id);
-    }
-    if (!rx) {
-      rx = await Prescription.findOne({ $or: [{ id: req.params.id }, { upid: req.params.id }] });
-    }
-    
+    const rx = await findRx(req.params.id);
     if (!rx) return res.status(404).json({ error: 'Prescription not found' });
 
     if (rx.status === 'Pending') {
       rx.status = 'Approved_Pending_Payment';
-    } else if (rx.status === 'Approved_Pending_Payment') {
-      rx.status = 'Paid_And_Dispensed';
-      if (req.body.dispensedBy) rx.dispensedBy = req.body.dispensedBy;
-    } else {
-      rx.status = 'Paid_And_Dispensed';
+      rx.approvedBy = req.user.name;
+      await rx.save();
+      await logEvent(req, {
+        action: `E-Rx approved — ${rx.medicineName} for ${rx.patientName} (${rx.upid}), waiting for payment`,
+        category: 'prescription',
+        entityType: 'prescription',
+        entityId: rx._id,
+        data: { upid: rx.upid, status: rx.status },
+      });
+      return res.json(rx);
     }
 
-    await rx.save();
-    res.json(rx);
+    if (rx.status === 'Approved_Pending_Payment') {
+      const qty = Number(req.body.dispenseQuantity);
+      let dispense = null;
+      if (qty > 0) {
+        dispense = await deductFifo({ medicineName: rx.medicineName, quantity: qty, prescriptionId: rx._id, by: req.user.name });
+      }
+      const amount = dispense ? dispense.batches.reduce((s, b) => s + b.taken * (b.rate || 0), 0) : 0;
+      const billId = `BILL-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+      const paymentMethod = ['Cash', 'Card', 'UPI'].includes(req.body.paymentMethod) ? req.body.paymentMethod : 'UPI';
+
+      rx.status = 'Paid_And_Dispensed';
+      rx.dispensedBy = req.user.name;
+      rx.dispensedQuantity = dispense?.quantityDeducted || 0;
+      rx.dispensedBatches = dispense?.batches || [];
+      rx.billId = billId;
+      rx.billAmount = amount;
+      await rx.save();
+
+      const revenue = await PharmacyRevenue.create({
+        billId,
+        patientId: rx.upid,
+        items: `${rx.medicineName} (${rx.dispensedQuantity})`,
+        quantity: rx.dispensedQuantity,
+        amount,
+        paymentMethod,
+        category: 'Prescription Sales',
+        prescription: rx._id,
+        recordedBy: req.user.name,
+      });
+
+      await logEvent(req, {
+        action: `Paid & dispensed — ${rx.dispensedQuantity} × ${rx.medicineName} for ${rx.patientName} (${rx.upid}), bill ${billId} ₹${amount}`,
+        category: 'payment',
+        entityType: 'prescription',
+        entityId: rx._id,
+        data: { upid: rx.upid, billId, amount, paymentMethod, batches: rx.dispensedBatches.map((b) => ({ batchId: b.batchId, taken: b.taken })) },
+      });
+      return res.json({ ...rx.toObject(), bill: revenue });
+    }
+
+    return res.status(409).json({ error: 'This prescription has already been paid and dispensed' });
   } catch (err) {
+    if (err instanceof StockError) {
+      return res.status(err.status).json({ error: err.message, available: err.available, shortfall: err.shortfall });
+    }
     res.status(400).json({ error: err.message });
   }
 });
 
 export default router;
-

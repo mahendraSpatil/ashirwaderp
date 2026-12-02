@@ -48,6 +48,8 @@ const patientSchema = new mongoose.Schema(
       default: 'Low',
     },
     riskFlags: [{ type: String }],
+    // Reasons produced by the rule-based risk engine (services/risk.js)
+    riskReasons: [{ type: String }],
     bp: { type: String, default: '--/--' },
     weight: { type: String, default: '--' },
     fetalHeartRate: { type: String, default: '--' },

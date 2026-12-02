@@ -1,6 +1,8 @@
 import { Router } from 'express';
+import mongoose from 'mongoose';
 import { User } from '../models/User.js';
-import { hashPassword, verifyPassword, signToken, verifyToken } from '../utils/auth.js';
+import { hashPassword, verifyPassword, signToken } from '../utils/auth.js';
+import { requireAuth } from '../middleware/auth.js';
 
 const router = Router();
 
@@ -42,25 +44,20 @@ function createMemoryUser({ fullName, email, passwordHash, role, avatarInitials 
 memoryUsers.set(demoUser.email, demoUser);
 memoryUsers.set(demoUser._id, demoUser);
 
+// The in-memory store (incl. the demo user) is only used when MongoDB is NOT connected,
+// so the demo login can never act as a backdoor on a live database.
+const dbReady = () => mongoose.connection.readyState === 1;
+
 async function findUserByEmailSafe(email) {
   const key = String(email).trim().toLowerCase();
-  if (memoryUsers.has(key)) return memoryUsers.get(key);
-  try {
-    const u = await User.findOne({ email: key });
-    return u;
-  } catch (_) {
-    return memoryUsers.get(key) || null;
-  }
+  if (!dbReady()) return memoryUsers.get(key) || null;
+  return User.findOne({ email: key });
 }
 
 async function findUserByIdSafe(id) {
-  if (memoryUsers.has(id)) return memoryUsers.get(id);
-  try {
-    const u = await User.findById(id);
-    return u;
-  } catch (_) {
-    return memoryUsers.get(id) || null;
-  }
+  if (!dbReady()) return memoryUsers.get(id) || null;
+  if (!mongoose.isValidObjectId(id)) return null;
+  return User.findById(id);
 }
 
 function getInitials(name) {
@@ -108,8 +105,21 @@ router.post('/signup', async (req, res) => {
     }
 
     const validRoles = ['Doctor', 'Nurse', 'Pharmacist', 'Admin'];
-    const normalizedRole =
-      validRoles.find((r) => r.toLowerCase() === String(role).trim().toLowerCase()) || 'Doctor';
+    const normalizedRole = validRoles.find((r) => r.toLowerCase() === String(role).trim().toLowerCase());
+    if (!normalizedRole) {
+      return res.status(400).json({ error: `Role must be one of: ${validRoles.join(', ')}` });
+    }
+    if (String(password).length < 8) {
+      return res.status(400).json({ error: 'Password must be at least 8 characters' });
+    }
+
+    // Admin accounts can only be created with the clinic's invite code (ADMIN_INVITE_CODE).
+    if (normalizedRole === 'Admin') {
+      const code = process.env.ADMIN_INVITE_CODE;
+      if (!code || String(req.body.inviteCode || '') !== code) {
+        return res.status(403).json({ error: 'A valid admin invite code is required to create an Admin account' });
+      }
+    }
 
     const existing = await findUserByEmailSafe(cleanEmail);
     if (existing) {
@@ -118,7 +128,15 @@ router.post('/signup', async (req, res) => {
 
     let user;
     const pwHash = hashPassword(password);
-    try {
+    if (!dbReady()) {
+      user = createMemoryUser({
+        fullName: cleanFullName,
+        email: cleanEmail,
+        passwordHash: pwHash,
+        role: normalizedRole,
+        avatarInitials: getInitials(cleanFullName),
+      });
+    } else try {
       user = await User.create({
         fullName: cleanFullName,
         email: cleanEmail,
@@ -130,17 +148,10 @@ router.post('/signup', async (req, res) => {
       if (e.code === 11000) {
         return res.status(409).json({ error: 'An account with this email already exists' });
       }
-      // DB not available or offline — create in-memory user
-      user = createMemoryUser({
-        fullName: cleanFullName,
-        email: cleanEmail,
-        passwordHash: pwHash,
-        role: normalizedRole,
-        avatarInitials: getInitials(cleanFullName),
-      });
+      throw e;
     }
 
-    const token = signToken({ userId: user._id.toString(), role: user.role });
+    const token = signToken({ userId: user._id.toString(), role: user.role, name: user.fullName });
     res.status(201).json({ token, user: publicUser(user) });
   } catch (err) {
     res.status(400).json({ error: err.message || 'Signup failed' });
@@ -177,7 +188,7 @@ router.post('/signin', async (req, res) => {
       return res.status(401).json({ error: 'Invalid email or password' });
     }
 
-    const token = signToken({ userId: String(user._id), role: user.role });
+    const token = signToken({ userId: String(user._id), role: user.role, name: user.fullName });
     res.json({ token, user: publicUser(user) });
   } catch (err) {
     console.error('Signin error:', err);
@@ -186,23 +197,12 @@ router.post('/signin', async (req, res) => {
 });
 
 // GET /api/auth/me — validate token and return current user
-router.get('/me', async (req, res) => {
+router.get('/me', requireAuth, async (req, res) => {
   try {
-    const auth = req.headers.authorization;
-    if (!auth || !auth.startsWith('Bearer ')) {
-      return res.status(401).json({ error: 'No token provided' });
-    }
-    const token = auth.slice(7);
-    const payload = verifyToken(token);
-    if (!payload) {
-      return res.status(401).json({ error: 'Invalid or expired token' });
-    }
-
-    const user = await findUserByIdSafe(payload.userId);
+    const user = await findUserByIdSafe(req.user.id);
     if (!user || !user.isActive) {
       return res.status(401).json({ error: 'User not found' });
     }
-
     res.json({ user: publicUser(user) });
   } catch (err) {
     res.status(500).json({ error: err.message });

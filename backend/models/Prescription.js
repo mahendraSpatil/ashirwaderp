@@ -18,6 +18,11 @@ const prescriptionSchema = new mongoose.Schema(
     },
     prescribedBy: { type: mongoose.Schema.Types.Mixed, default: 'Dr. Ananya Iyer' },
     dispensedBy: { type: mongoose.Schema.Types.Mixed },
+    approvedBy: { type: String },
+    dispensedQuantity: { type: Number },
+    dispensedBatches: [{ batchId: String, taken: Number, expiryDate: Date, rate: Number }],
+    billId: { type: String },
+    billAmount: { type: Number },
     blockHash: { type: String, default: '' },
   },
   { timestamps: true }
