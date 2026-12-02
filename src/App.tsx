@@ -1,6 +1,6 @@
 import { useState, useCallback } from 'react';
-import type { Prescription, AuditEntry, AuditCategory } from '@/types';
-import { generateHash } from '@/services/utils';
+import type { Prescription, AuditCategory } from '@/types';
+import { api } from '@/services/api';
 import { useAuth } from '@/services/AuthContext';
 import AuthScreen from '@/components/AuthScreen';
 import Header from '@/components/Header';
@@ -12,38 +12,21 @@ import AdminDashboard from '@/components/dashboards/AdminDashboard';
 export default function App() {
   const { user, loading, signOut } = useAuth();
   const [prescriptions, setPrescriptions] = useState<Prescription[]>([]);
-  const [auditLog, setAuditLog] = useState<AuditEntry[]>([]);
-  
+
+  // Clinical actions (registration, triage, e-Rx, dispensing, uploads, stock changes) are written to
+  // the blockchain ledger by the server itself. This callback is only for UI-level events that the
+  // server cannot see (e.g. an auto-preorder click); the actor is taken from the login token.
   const addAuditEntry = useCallback(
-    (action: string, actor: string, category: AuditCategory): string => {
-      const hash = generateHash();
-      setAuditLog((prev) => [
-        {
-          id: `a${Date.now()}`,
-          action,
-          actor,
-          timestamp: new Date().toISOString(),
-          hash,
-          category,
-        },
-        ...prev,
-      ]);
-      return hash;
+    (action: string, _actor: string, category: AuditCategory): string => {
+      api.logAuditEvent(action, category).catch((err) => console.error('Ledger write failed:', err));
+      return '';
     },
     []
   );
 
-  const handlePrescriptionSent = useCallback(
-    (rx: Prescription) => {
-      setPrescriptions((prev) => [rx, ...prev]);
-      addAuditEntry(
-        `E-Rx sent to pharmacy — ${rx.medicineName} for ${rx.patientName}`,
-        user?.name || 'Doctor',
-        'prescription'
-      );
-    },
-    [addAuditEntry, user]
-  );
+  const handlePrescriptionSent = useCallback((rx: Prescription) => {
+    setPrescriptions((prev) => [rx, ...prev]);
+  }, []);
 
   const handleAdvanceRx = useCallback((id: string) => {
     setPrescriptions((prev) =>
@@ -91,7 +74,7 @@ export default function App() {
           onAuditLog={addAuditEntry}
         />
       )}
-      {user.role === 'admin' && <AdminDashboard auditLog={auditLog} />}
+      {user.role === 'admin' && <AdminDashboard />}
     </div>
   );
 }

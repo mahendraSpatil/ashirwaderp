@@ -24,7 +24,7 @@ import {
   Eye,
 } from 'lucide-react';
 import type { AuditCategory } from '@/types';
-import { generateHash } from '@/services/utils';
+import { sha256File } from '@/services/utils';
 import { api } from '@/services/api';
 import DocumentViewerModal from '@/components/shared/DocumentViewerModal';
 
@@ -139,7 +139,12 @@ export default function NurseDashboard({ onAuditLog }: NurseDashboardProps) {
           complaint: p.notes || 'Routine check-up',
           waitMinutes: p.waitMinutes || 5,
           priority: isHighRisk ? 'Emergency' : isMedRisk ? 'High Priority' : 'Routine',
-          escalationReason: isHighRisk ? 'Clinically flagged as high risk' : undefined,
+          escalationReason:
+            p.riskReasons && p.riskReasons.length > 0
+              ? p.riskReasons.join(' · ')
+              : isHighRisk
+              ? 'Clinically flagged as high risk'
+              : undefined,
           status: p.status || 'waiting',
           documents: p.documents || [],
         };
@@ -173,14 +178,6 @@ export default function NurseDashboard({ onAuditLog }: NurseDashboardProps) {
       
       await api.updatePatient(id, { status: 'in_consultation' });
 
-      const patient = queue.find((p) => p.id === id);
-      if (patient) {
-        onAuditLog(
-          `Patient called in — ${patient.name} (${patient.upid}), Priority: ${patient.priority}`,
-          'Nurse Priya Menon',
-          'triage'
-        );
-      }
     } catch (error) {
       console.error("Failed to update status:", error);
       fetchPatients();
@@ -205,12 +202,6 @@ export default function NurseDashboard({ onAuditLog }: NurseDashboardProps) {
         riskLevel: finalRisk
       });
 
-      // Log it
-      onAuditLog(
-        `Patient triaged — BP ${bpSys}/${bpDia}, Weight ${weight}kg, FHR ${fhr || 'N/A'} bpm, Risk: ${finalRisk}`,
-        'Nurse Priya Menon',
-        'triage'
-      );
       
       setTriageToast(true);
       setTimeout(() => setTriageToast(false), 3000);
@@ -239,61 +230,48 @@ export default function NurseDashboard({ onAuditLog }: NurseDashboardProps) {
     });
   };
 
-  const handleFileUpload = (files: FileList | null) => {
+  const handleFileUpload = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     const targetPatientId = selectedPatientId || (queue.length > 0 ? queue[0].id : '');
     setHashing(true);
 
-    setTimeout(async () => {
-      const newFiles: UploadedFile[] = Array.from(files).map((file) => ({
-        name: file.name,
-        size: file.size,
-        hash: generateHash(),
-        timestamp: new Date().toISOString(),
-      }));
-
-      setUploadedFiles((prev) => [...newFiles, ...prev]);
-
-      const fileArray = Array.from(files);
-      for (let i = 0; i < fileArray.length; i++) {
-        const file = fileArray[i];
-        const f = newFiles[i];
-        
-        let dataUrl = '';
-        try {
-          dataUrl = await readFileAsDataURL(file);
-        } catch (e) {
-          console.error("Failed to read file", e);
-        }
-
-        onAuditLog(
-          `PCPNDT document uploaded — ${f.name} (Merkle root: ${f.hash.slice(0, 18)}…)`,
-          'Nurse Priya Menon',
-          'imaging'
-        );
-
-        if (targetPatientId) {
-          try {
-            await api.uploadPatientDocument(targetPatientId, {
-              name: f.name,
-              type: 'PCPNDT Record',
-              hash: f.hash,
-              url: dataUrl,
-              verified: true,
-              pcpndtCompliant: true,
-              uploadedBy: 'Nurse Priya Menon',
-            });
-          } catch (err) {
-            console.error("Failed to persist document to patient in database:", err);
-          }
-        }
+    const fileArray = Array.from(files);
+    for (const file of fileArray) {
+      let dataUrl = '';
+      let hash = '';
+      try {
+        // SHA-256 of the actual file bytes; the server recomputes it and rejects any mismatch.
+        [hash, dataUrl] = await Promise.all([sha256File(file), readFileAsDataURL(file)]);
+      } catch (e) {
+        console.error('Failed to read file', e);
+        continue;
       }
 
-      setHashing(false);
+      setUploadedFiles((prev) => [
+        { name: file.name, size: file.size, hash, timestamp: new Date().toISOString() },
+        ...prev,
+      ]);
+
       if (targetPatientId) {
-        fetchPatients(true);
+        try {
+          await api.uploadPatientDocument(targetPatientId, {
+            name: file.name,
+            type: 'PCPNDT Record',
+            hash,
+            url: dataUrl,
+            pcpndtCompliant: true,
+          });
+        } catch (err) {
+          console.error('Failed to persist document to patient in database:', err);
+          alert(`Upload of ${file.name} failed: ${err instanceof Error ? err.message : 'unknown error'}`);
+        }
       }
-    }, 500); // Reduced delay slightly
+    }
+
+    setHashing(false);
+    if (targetPatientId) {
+      fetchPatients(true);
+    }
   };
 
   const handleDrop = (e: React.DragEvent) => {
@@ -336,11 +314,6 @@ export default function NurseDashboard({ onAuditLog }: NurseDashboardProps) {
       };
 
       const created = await api.createPatient(payload);
-      onAuditLog(
-        `New patient registered — ${created.name} (${created.upid})`,
-        'Nurse Priya Menon',
-        'triage'
-      );
 
       setShowAddModal(false);
       // Reset form

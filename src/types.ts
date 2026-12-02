@@ -65,7 +65,7 @@ export interface InventoryItem {
   reorderLevel: number;
 }
 
-export type AuditCategory = 'imaging' | 'prescription' | 'triage' | 'system' | 'payment';
+export type AuditCategory = 'imaging' | 'prescription' | 'triage' | 'system' | 'payment' | 'inventory';
 
 export interface AuditEntry {
   id: string;

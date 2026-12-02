@@ -116,7 +116,6 @@ export default function DoctorDashboard({ onPrescriptionSent }: DoctorDashboardP
       dosage,
       instructions: 'As directed by physician',
       status: 'Pending' as const,
-      prescribedBy: 'Dr. Ananya Iyer',
       timestamp: new Date().toISOString(),
     };
 
@@ -130,10 +129,7 @@ export default function DoctorDashboard({ onPrescriptionSent }: DoctorDashboardP
       setTimeout(() => setSentToast(false), 3000);
     } catch (error) {
       console.error("Failed to send prescription:", error);
-      // Still trigger local state as fallback
-      onPrescriptionSent(rxData as Prescription);
-      setSentToast(true);
-      setTimeout(() => setSentToast(false), 3000);
+      alert(`E-Rx was NOT sent: ${error instanceof Error ? error.message : 'network error'}`);
     }
   };
 
@@ -240,9 +236,9 @@ export default function DoctorDashboard({ onPrescriptionSent }: DoctorDashboardP
             </div>
 
             {/* Risk flags */}
-            {(activePatient.riskFlags || []).length > 0 && (
-              <div className="flex flex-wrap gap-2 mb-5">
-                {activePatient.riskFlags.map((flag: string) => (
+            {[...(activePatient.riskReasons || []), ...(activePatient.riskFlags || [])].length > 0 && (
+              <div className="flex flex-wrap gap-2 mb-5" title="Flags raised by the rule-based risk engine and the nurse">
+                {[...new Set<string>([...(activePatient.riskReasons || []), ...(activePatient.riskFlags || [])])].map((flag: string) => (
                   <span
                     key={flag}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-100 text-amber-600 text-xs font-medium"

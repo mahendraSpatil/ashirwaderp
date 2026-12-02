@@ -229,6 +229,7 @@ export default function AuthScreen() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
+  const [inviteCode, setInviteCode] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -355,7 +356,7 @@ export default function AuthScreen() {
         setSubmitting(false);
       }
     } else {
-      const { error: signUpError } = await signUp(email, password, fullName, targetRole);
+      const { error: signUpError } = await signUp(email, password, fullName, targetRole, inviteCode || undefined);
       if (signUpError) {
         setError(signUpError);
         setSubmitting(false);
@@ -1035,10 +1036,27 @@ export default function AuthScreen() {
                       className="input-field pl-10"
                       placeholder="••••••••"
                       required
-                      minLength={6}
+                      minLength={mode === 'signup' ? 8 : 1}
                     />
                   </div>
                 </div>
+
+                {mode === 'signup' && (selectedRole || 'doctor') === 'admin' && (
+                  <div>
+                    <label className="label-text block mb-1.5">Admin invite code</label>
+                    <div className="relative">
+                      <Lock className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-ink-400" strokeWidth={1.5} />
+                      <input
+                        type="password"
+                        value={inviteCode}
+                        onChange={(e) => setInviteCode(e.target.value)}
+                        className="input-field pl-10"
+                        placeholder="Provided by the clinic administrator"
+                        required
+                      />
+                    </div>
+                  </div>
+                )}
 
                 {error && (
                   <div className="flex items-start gap-2 bg-red-50 border border-red-100 text-red-600 px-4 py-3 rounded-xl text-sm animate-fade-in">

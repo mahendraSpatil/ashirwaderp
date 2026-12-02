@@ -35,6 +35,7 @@ import {
   Printer,
 } from 'lucide-react';
 import type { Prescription, PrescriptionStatus, AuditCategory, InventoryItem, PharmacyRevenue } from '@/types';
+import type { ForecastItem } from '@/services/api';
 import { api } from '@/services/api';
 
 interface PharmacyDashboardProps {
@@ -102,14 +103,29 @@ export default function PharmacyDashboard({
   const [successToast, setSuccessToast] = useState<string | null>(null);
 
   // Pharmacy Revenue State
-  const [pharmacyRevenue, setPharmacyRevenue] = useState<PharmacyRevenue[]>([
-    { id: 'PR-101', date: new Date().toISOString(), billId: 'BILL-441', patientId: 'UPID-1055', items: 'Labetalol 200mg (30), Folic Acid 5mg (30)', quantity: 60, amount: 660, paymentMethod: 'UPI', category: 'Prescription Sales' },
-    { id: 'PR-102', date: new Date().toISOString(), billId: 'BILL-442', patientId: '', items: 'Paracetamol 500mg (10)', quantity: 10, amount: 40, paymentMethod: 'Cash', category: 'OTC Sales' },
-  ]);
+  const [pharmacyRevenue, setPharmacyRevenue] = useState<PharmacyRevenue[]>([]);
+  const [forecastItems, setForecastItems] = useState<ForecastItem[]>([]);
+  const [forecastModel, setForecastModel] = useState<string>('');
 
-  const handleDeletePharmacyRevenue = (id: string) => {
-    if (confirm('Are you sure you want to delete this revenue entry?')) {
-      setPharmacyRevenue(prev => prev.filter(entry => entry.id !== id));
+  const toPharmacyRevenue = (e: any): PharmacyRevenue => ({
+    id: e._id || e.id,
+    date: e.date,
+    billId: e.billId,
+    patientId: e.patientId,
+    items: e.items,
+    quantity: e.quantity,
+    amount: e.amount,
+    paymentMethod: e.paymentMethod,
+    category: e.category,
+  });
+
+  const handleDeletePharmacyRevenue = async (id: string) => {
+    if (!confirm('Are you sure you want to delete this revenue entry? The deletion is recorded on the ledger.')) return;
+    try {
+      await api.deletePharmacyRevenue(id);
+      setPharmacyRevenue((prev) => prev.filter((entry) => entry.id !== id));
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to delete entry');
     }
   };
 
@@ -117,6 +133,7 @@ export default function PharmacyDashboard({
   const [billModalOpen, setBillModalOpen] = useState(false);
   const [selectedRxForBill, setSelectedRxForBill] = useState<Prescription | null>(null);
   const [billDetails, setBillDetails] = useState<{ rate: number; quantity: number; total: number } | null>(null);
+  const [billPaymentMethod, setBillPaymentMethod] = useState<'UPI' | 'Cash' | 'Card'>('UPI');
 
   // Form fields
   const [medName, setMedName] = useState('');
@@ -165,11 +182,13 @@ export default function PharmacyDashboard({
 
   const fetchLiveData = async () => {
     try {
-      const [inventoryData, rxData, forecastData] = await Promise.all([
+      const [inventoryData, rxData, forecastData, revenueData] = await Promise.all([
         api.getInventory().catch(() => []),
         api.getPrescriptions().catch(() => []),
-        api.getForecasts().catch(() => []),
+        api.getInventoryForecast().catch(() => null),
+        api.getPharmacyRevenue().catch(() => []),
       ]);
+      setPharmacyRevenue((revenueData || []).map(toPharmacyRevenue));
 
       const formattedData: InventoryItem[] = (inventoryData || []).map((batch: any) => ({
         id: batch._id || batch.id,
@@ -203,16 +222,17 @@ export default function PharmacyDashboard({
       }));
       setLivePrescriptions(formattedRx);
 
-      // Setup forecast chart data
-      if (forecastData && forecastData.length > 0 && forecastData[0].supplement) {
-        setForecasts(forecastData);
-      } else {
-        setForecasts([
-          { supplement: 'Folic Acid', predictedDemand: 280, currentStock: 150 },
-          { supplement: 'Iron Tabs', predictedDemand: 310, currentStock: 350 },
-          { supplement: 'Calcium + D3', predictedDemand: 190, currentStock: 220 },
-          { supplement: 'Labetalol', predictedDemand: 120, currentStock: 80 },
-        ]);
+      // AI forecast (Holt's exponential smoothing on dispensing history, computed by the server)
+      if (forecastData) {
+        setForecastItems(forecastData.items);
+        setForecasts(
+          forecastData.items.map((f) => ({
+            supplement: f.supplement,
+            predictedDemand: f.predictedDemand,
+            currentStock: f.currentStock,
+          }))
+        );
+        setForecastModel(forecastData.model);
       }
     } catch (error) {
       console.error('Error fetching live data:', error);
@@ -265,12 +285,6 @@ export default function PharmacyDashboard({
 
       await api.addMedicine(payload);
 
-      // Log in cryptographic audit log
-      onAuditLog(
-        `Added medicine batch ${payload.batchId} (${payload.quantity} ${payload.unit}) for ${payload.medicineName} @ ₹${payload.rate}/${payload.unit}`,
-        'Karthik Rao',
-        'system'
-      );
 
       setSuccessToast(`Stock batch ${payload.batchId} added successfully!`);
       setTimeout(() => setSuccessToast(null), 3500);
@@ -294,11 +308,18 @@ export default function PharmacyDashboard({
     }
   };
 
-  const handleAdvance = async (rx: Prescription, dispenseQuantity = 30) => {
+  const handleAdvance = async (rx: Prescription, dispenseQuantity = 30, paymentMethod = 'UPI') => {
     const rxId = (rx as any)._id || rx.id;
     const isDispensing = rx.status === 'Approved_Pending_Payment';
     const nextStatus: PrescriptionStatus =
       rx.status === 'Pending' ? 'Approved_Pending_Payment' : 'Paid_And_Dispensed';
+
+    // The server deducts stock (FIFO), creates the bill and writes the ledger block in one step.
+    // If stock is short it refuses (409) and the prescription stays where it is.
+    const result = await api.advancePrescription(
+      rxId,
+      isDispensing ? { dispenseQuantity, paymentMethod } : {}
+    );
 
     onAdvanceRx(rx.id);
     setLivePrescriptions((prev) =>
@@ -306,34 +327,8 @@ export default function PharmacyDashboard({
         r.id === rxId || (r as any)._id === rxId ? { ...r, status: nextStatus } : r
       )
     );
-
-    try {
-      await api.advancePrescription(rxId, 'Karthik Rao');
-    } catch (err) {
-      console.error('Failed to advance prescription in database:', err);
-    }
-
-    if (isDispensing) {
-      try {
-        await api.deductInventory(rx.medicineName, dispenseQuantity);
-        await fetchLiveData();
-      } catch (error) {
-        console.error('Failed to deduct stock in database:', error);
-      }
-    }
-
-    const auditStatusLabel =
-      rx.status === 'Pending'
-        ? 'Approved — Waiting for Payment'
-        : rx.status === 'Approved_Pending_Payment'
-        ? 'Paid & Dispensed'
-        : 'Dispensed';
-
-    onAuditLog(
-      `E-Rx ${auditStatusLabel} — ${rx.medicineName} for ${rx.patientName}`,
-      'Karthik Rao',
-      isDispensing ? 'payment' : 'prescription'
-    );
+    if (isDispensing) await fetchLiveData();
+    return result;
   };
 
   const handleOpenBillModal = (rx: Prescription) => {
@@ -353,35 +348,30 @@ export default function PharmacyDashboard({
 
   const handleConfirmBillAndDispense = async () => {
     if (!selectedRxForBill || !billDetails) return;
-    await handleAdvance(selectedRxForBill, billDetails.quantity);
-    
-    // Add to pharmacy revenue
-    const newRevenue: PharmacyRevenue = {
-      id: `PR-${Math.floor(Math.random() * 10000)}`,
-      date: new Date().toISOString(),
-      billId: `BILL-${Math.floor(Math.random() * 10000)}`,
-      patientId: selectedRxForBill.upid,
-      items: `${selectedRxForBill.medicineName} (${billDetails.quantity})`,
-      quantity: billDetails.quantity,
-      amount: billDetails.total,
-      paymentMethod: 'UPI', // Defaulting for mock
-      category: 'Prescription Sales'
-    };
-    setPharmacyRevenue(prev => [newRevenue, ...prev]);
-
-    setBillModalOpen(false);
-    setSelectedRxForBill(null);
-    
-    setSuccessToast(`Bill generated and ${selectedRxForBill.medicineName} dispensed successfully!`);
-    setTimeout(() => setSuccessToast(null), 3500);
+    try {
+      const result = await handleAdvance(selectedRxForBill, billDetails.quantity, billPaymentMethod);
+      if (result?.bill) setPharmacyRevenue((prev) => [toPharmacyRevenue(result.bill), ...prev]);
+      setBillModalOpen(false);
+      setSelectedRxForBill(null);
+      setSuccessToast(
+        `Bill ${result?.billId ?? ''} generated and ${selectedRxForBill.medicineName} dispensed (FIFO: ${
+          (result?.dispensedBatches || []).map((b: any) => `${b.batchId}×${b.taken}`).join(', ') || 'no stock deducted'
+        })`
+      );
+      setTimeout(() => setSuccessToast(null), 4500);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Dispensing failed');
+    }
   };
 
   const handleAutoPreorder = (supplement: string) => {
     setPreorderToast(supplement);
     onAuditLog(
-      `Auto-preorder triggered — ${supplement} (AI forecast below reorder threshold)`,
-      'Karthik Rao',
-      'system'
+      `Auto-preorder triggered — ${supplement} (AI forecast: reorder ${
+        forecastItems.find((f) => f.supplement === supplement)?.reorderQty ?? '?'
+      } units)`,
+      '',
+      'inventory'
     );
     setTimeout(() => setPreorderToast(null), 2800);
   };
@@ -390,7 +380,6 @@ export default function PharmacyDashboard({
     if (!confirm(`Are you sure you want to remove batch ${batchCode} of ${batchName}?`)) return;
     try {
       await api.deleteBatch(batchIdToDelete);
-      onAuditLog(`Removed stock batch ${batchCode} (${batchName})`, 'Karthik Rao', 'system');
       setInventory((prev) => prev.filter((b) => b.id !== batchIdToDelete));
       setSuccessToast(`Batch ${batchCode} removed.`);
       setTimeout(() => setSuccessToast(null), 2500);
@@ -578,7 +567,9 @@ export default function PharmacyDashboard({
                   <p className="text-xs text-ink-400 mb-3">{rx.instructions}</p>
                   {rx.status === 'Pending' && (
                     <button
-                      onClick={() => handleAdvance(rx)}
+                      onClick={() =>
+                        handleAdvance(rx).catch((err) => alert(err instanceof Error ? err.message : 'Could not approve'))
+                      }
                       className="btn-terracotta px-4 py-2 text-sm flex items-center gap-2"
                     >
                       <CheckCircle2 className="w-3.5 h-3.5" />
@@ -614,7 +605,9 @@ export default function PharmacyDashboard({
             </div>
             <div>
               <h3 className="font-serif text-xl text-ink-900">AI Demand Forecast</h3>
-              <p className="text-xs text-ink-400">Predicted from upcoming EDDs</p>
+              <p className="text-xs text-ink-400" title={forecastModel}>
+                Next 4 weeks · learned from dispensing history
+              </p>
             </div>
           </div>
           <ResponsiveContainer width="100%" height={220}>
@@ -659,20 +652,41 @@ export default function PharmacyDashboard({
           <div className="mt-4 pt-4 border-t border-beige-200">
             <p className="label-text mb-3">Critical Items — Auto-Preorder</p>
             <div className="flex flex-wrap gap-2">
-              {forecasts
-                .filter((f) => f.predictedDemand > f.currentStock)
+              {forecastItems
+                .filter((f) => f.needsReorder)
                 .map((f) => (
                   <button
                     key={f.supplement}
                     onClick={() => handleAutoPreorder(f.supplement)}
+                    title={`Stock ${f.currentStock} · forecast ${f.predictedDemand} in 4 weeks · safety stock ${f.safetyStock}${
+                      f.daysOfCover !== null ? ` · ~${f.daysOfCover} days of cover` : ''
+                    }`}
                     className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-terracotta-50 border border-terracotta-100 text-terracotta-600 text-xs font-medium hover:bg-terracotta-100 transition-colors"
                   >
                     <Zap className="w-3.5 h-3.5" />
                     {f.supplement}
+                    <span className="text-terracotta-400">+{f.reorderQty}</span>
                     <ShoppingCart className="w-3.5 h-3.5" />
                   </button>
                 ))}
+              {forecastItems.length > 0 && !forecastItems.some((f) => f.needsReorder) && (
+                <span className="text-xs text-ink-400">No reorders needed for the next 4 weeks.</span>
+              )}
             </div>
+            {forecastItems.some((f) => f.expiryRisk.quantity > 0) && (
+              <div className="mt-3 space-y-1">
+                <p className="label-text">Expiry risk (FIFO simulation)</p>
+                {forecastItems
+                  .filter((f) => f.expiryRisk.quantity > 0)
+                  .map((f) => (
+                    <p key={f.medicineId} className="text-xs text-amber-700 bg-amber-50 border border-amber-100 rounded-lg px-2.5 py-1.5">
+                      {f.supplement}: {f.expiryRisk.quantity} {f.unit.toLowerCase()}(s) in{' '}
+                      {f.expiryRisk.batches.map((b) => `${b.batchId} (exp ${new Date(b.expiryDate).toLocaleDateString('en-IN')})`).join(', ')}{' '}
+                      will expire before use at the forecast rate
+                    </p>
+                  ))}
+              </div>
+            )}
             {preorderToast && (
               <div className="mt-3 bg-sage-50 border border-sage-200 text-sage-500 px-3 py-2 rounded-xl text-xs font-medium flex items-center gap-2 animate-fade-in">
                 <CheckCircle2 className="w-3.5 h-3.5" />
@@ -1186,7 +1200,19 @@ export default function PharmacyDashboard({
             </div>
 
             {/* Actions */}
-            <div className="flex items-center justify-end gap-3 pt-5 border-t border-beige-200 print:hidden">
+            <div className="flex flex-wrap items-center justify-end gap-3 pt-5 border-t border-beige-200 print:hidden">
+              <label className="flex items-center gap-2 text-sm text-ink-500 mr-auto">
+                Paid by
+                <select
+                  value={billPaymentMethod}
+                  onChange={(e) => setBillPaymentMethod(e.target.value as 'UPI' | 'Cash' | 'Card')}
+                  className="input-field py-1.5 bg-white w-auto"
+                >
+                  <option>UPI</option>
+                  <option>Cash</option>
+                  <option>Card</option>
+                </select>
+              </label>
               <button
                 onClick={() => window.print()}
                 className="btn-ghost px-5 py-2.5 text-sm flex items-center gap-2"

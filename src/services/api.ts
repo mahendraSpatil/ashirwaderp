@@ -29,6 +29,12 @@ async function apiRequest<T>(
 
   const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
 
+  if (res.status === 401 && token && !path.startsWith('/auth/sign')) {
+    // Token expired or revoked: drop it and let AuthContext send the user back to sign-in.
+    clearToken();
+    window.dispatchEvent(new Event('auth:expired'));
+  }
+
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
     try {
@@ -58,10 +64,10 @@ export interface AuthResponse {
 }
 
 export const api = {
-  signUp: (email: string, password: string, fullName: string, role: string) =>
+  signUp: (email: string, password: string, fullName: string, role: string, inviteCode?: string) =>
     apiRequest<AuthResponse>('/auth/signup', {
       method: 'POST',
-      body: JSON.stringify({ email, password, fullName, role }),
+      body: JSON.stringify({ email, password, fullName, role, inviteCode }),
     }),
 
   signIn: (email: string, password: string) =>
@@ -148,12 +154,32 @@ export const api = {
       body: JSON.stringify(docData),
     }),
 
-  // Advance prescription status in the 3-step lock
-  advancePrescription: (id: string, dispensedBy?: string) =>
-    apiRequest(`/prescriptions/${id}/advance`, {
+  // Advance prescription status in the 3-step lock. The dispense step deducts stock (FIFO)
+  // and creates the bill on the server, so pass the quantity and payment method there.
+  advancePrescription: (id: string, opts: { dispenseQuantity?: number; paymentMethod?: string } = {}) =>
+    apiRequest<any>(`/prescriptions/${id}/advance`, {
       method: 'PATCH',
-      body: JSON.stringify({ dispensedBy }),
+      body: JSON.stringify(opts),
     }),
+
+  // Re-hash a stored document on the server and compare with the ledger
+  verifyDocument: (patientId: string, docId: string) =>
+    apiRequest<DocumentVerification>(`/patients/${patientId}/documents/${docId}/verify`),
+
+  getPatientRisk: (patientId: string) =>
+    apiRequest<{ level: string; reasons: string[] }>(`/patients/${patientId}/risk`),
+
+  // --- AI FORECAST ---
+  getInventoryForecast: () => apiRequest<InventoryForecast>('/inventory/forecast'),
+
+  // --- BLOCKCHAIN LEDGER ---
+  getAuditLog: (limit = 100) => apiRequest<LedgerBlock[]>(`/audit?limit=${limit}`),
+  logAuditEvent: (action: string, category: string) =>
+    apiRequest<LedgerBlock>('/audit', { method: 'POST', body: JSON.stringify({ action, category }) }),
+  verifyLedger: () => apiRequest<LedgerVerification>('/audit/verify'),
+  getAnchors: () => apiRequest<{ chainEnabled: boolean; anchors: LedgerAnchor[] }>('/audit/anchors'),
+  anchorLedger: () => apiRequest<LedgerAnchor>('/audit/anchor', { method: 'POST' }),
+  getBlockProof: (blockNumber: number) => apiRequest<any>(`/audit/proof/${blockNumber}`),
 
   // --- FINANCE FUNCTIONS ---
   getRevenue: () => apiRequest<any[]>('/finance/revenue'),
@@ -163,6 +189,93 @@ export const api = {
   // --- REVENUE REGISTRIES ---
   getClinicalRevenue: () => apiRequest<any[]>('/finance/clinical-revenue'),
   addClinicalRevenue: (data: any) => apiRequest<any>('/finance/clinical-revenue', { method: 'POST', body: JSON.stringify(data) }),
+  deleteClinicalRevenue: (id: string) => apiRequest<any>(`/finance/clinical-revenue/${id}`, { method: 'DELETE' }),
   getPharmacyRevenue: () => apiRequest<any[]>('/finance/pharmacy-revenue'),
   addPharmacyRevenue: (data: any) => apiRequest<any>('/finance/pharmacy-revenue', { method: 'POST', body: JSON.stringify(data) }),
+  deletePharmacyRevenue: (id: string) => apiRequest<any>(`/finance/pharmacy-revenue/${id}`, { method: 'DELETE' }),
 };
+
+// ---------- types for the AI + blockchain endpoints ----------
+export interface LedgerBlock {
+  _id: string;
+  blockNumber: number;
+  timestamp?: string;
+  createdAt: string;
+  action: string;
+  actor: string;
+  category: 'imaging' | 'prescription' | 'triage' | 'system' | 'payment' | 'inventory';
+  hash: string;
+  previousHash: string;
+  dataHash?: string;
+  version?: number;
+}
+
+export interface LedgerAnchor {
+  _id: string;
+  fromBlock: number;
+  toBlock: number;
+  leafCount: number;
+  merkleRoot: string;
+  status: 'anchored' | 'local';
+  network?: string;
+  txHash?: string;
+  explorerUrl?: string;
+  createdAt: string;
+}
+
+export interface LedgerVerification {
+  valid: boolean;
+  totalBlocks: number;
+  headHash?: string;
+  invalidBlock?: number;
+  reason?: string;
+  lastAnchor?: LedgerAnchor | null;
+  checkedAt?: string;
+}
+
+export interface DocumentVerification {
+  documentId: string;
+  name: string;
+  storedHash: string;
+  recomputedHash: string | null;
+  ledgerHash: string | null;
+  ledgerBlock: number | null;
+  fileIntact: boolean | null;
+  matchesLedger: boolean | null;
+  verified: boolean;
+}
+
+export interface ForecastItem {
+  medicineId: string;
+  medicine: string;
+  supplement: string;
+  category: string;
+  unit: string;
+  currentStock: number;
+  expiredStock: number;
+  history: number[];
+  weeklyForecast: number[];
+  predictedDemand: number;
+  dailyRate: number;
+  daysOfCover: number | null;
+  stockoutDate: string | null;
+  safetyStock: number;
+  reorderLevel: number;
+  reorderQty: number;
+  needsReorder: boolean;
+  expiryRisk: { quantity: number; batches: { batchId: string; expiryDate: string; quantity: number }[] };
+  method: 'holt-damped' | 'average' | 'none';
+  params?: { alpha: number; beta: number; phi: number };
+  rmse: number;
+}
+
+export interface InventoryForecast {
+  generatedAt: string;
+  model: string;
+  horizonWeeks: number;
+  demandWeeks: number;
+  leadTimeDays: number;
+  items: ForecastItem[];
+  summary: { week: string; actualDemand?: number; forecastedDemand?: number; currentStock: number; projected?: boolean }[];
+  upcomingDeliveries: { next4Weeks: number; next8Weeks: number };
+}

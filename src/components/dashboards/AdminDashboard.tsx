@@ -33,16 +33,20 @@ import {
   CheckCircle2,
   Calendar,
   Trash2,
+  Package,
+  ShieldAlert,
+  RefreshCw,
+  Anchor as AnchorIcon,
+  ExternalLink,
+  Loader2,
 } from 'lucide-react';
-import type { AuditEntry, AuditCategory, ClinicalRevenue } from '@/types';
-import { api } from '@/services/api'; // The bridge! (Mock data imports removed completely)
+import type { AuditEntry, AuditCategory, ClinicalRevenue, ClinicalRevenueCategory } from '@/types';
+import { api, type LedgerVerification, type LedgerAnchor } from '@/services/api';
+import { shortHash } from '@/services/utils';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import * as XLSX from 'xlsx';
 
-interface AdminDashboardProps {
-  auditLog: AuditEntry[];
-}
 
 const priorityConfig: Record<
   string,
@@ -77,6 +81,7 @@ const categoryIcon: Record<AuditCategory, typeof FileText> = {
   triage: AlertTriangle,
   system: Settings,
   payment: CreditCard,
+  inventory: Package,
 };
 
 const categoryColor: Record<AuditCategory, string> = {
@@ -85,9 +90,10 @@ const categoryColor: Record<AuditCategory, string> = {
   triage: 'text-amber-400',
   system: 'text-blue-400',
   payment: 'text-purple-400',
+  inventory: 'text-teal-400',
 };
 
-export default function AdminDashboard({ auditLog }: AdminDashboardProps) {
+export default function AdminDashboard() {
   // Live Database States
   const [liveQueue, setLiveQueue] = useState<any[]>([]);
   const [revenue, setRevenue] = useState<any[]>([]);
@@ -95,12 +101,99 @@ export default function AdminDashboard({ auditLog }: AdminDashboardProps) {
   const [loading, setLoading] = useState(true);
 
   // Clinical Registry States
-  const [clinicalRegistry, setClinicalRegistry] = useState<ClinicalRevenue[]>([
-    { id: 'CR-001', date: new Date().toISOString(), patientId: 'UPID-1024', patientName: 'Aarti Sharma', category: 'Consultation', amount: 800, paymentMethod: 'UPI', project: 'OPD' },
-    { id: 'CR-002', date: new Date().toISOString(), patientId: 'UPID-1025', patientName: 'Priya Patel', category: 'Procedure/Surgery', amount: 15000, paymentMethod: 'Card', project: 'Maternity' },
-    { id: 'CR-003', date: new Date(Date.now() - 86400000).toISOString(), patientId: 'UPID-1010', patientName: 'Sneha Rao', category: 'IPD & Room Rent', amount: 4500, paymentMethod: 'Cash', project: 'General Ward' },
-    { id: 'CR-004', date: new Date(Date.now() - 86400000).toISOString(), category: 'Diagnostic Scan', amount: 1200, paymentMethod: 'UPI', project: 'Radiology' },
-  ]);
+  const [clinicalRegistry, setClinicalRegistry] = useState<ClinicalRevenue[]>([]);
+  const emptyEntry = { category: 'Consultation' as ClinicalRevenueCategory, amount: '', paymentMethod: 'UPI', patientName: '', project: 'OPD' };
+  const [newEntry, setNewEntry] = useState(emptyEntry);
+  const [savingEntry, setSavingEntry] = useState(false);
+
+  // Blockchain ledger state
+  const [auditLog, setAuditLog] = useState<(AuditEntry & { blockNumber: number })[]>([]);
+  const [verification, setVerification] = useState<LedgerVerification | null>(null);
+  const [anchors, setAnchors] = useState<LedgerAnchor[]>([]);
+  const [chainEnabled, setChainEnabled] = useState(false);
+  const [ledgerBusy, setLedgerBusy] = useState(false);
+  const [anchoring, setAnchoring] = useState(false);
+  const [ledgerMessage, setLedgerMessage] = useState<string | null>(null);
+  const [upcomingDeliveries, setUpcomingDeliveries] = useState<{ next4Weeks: number; next8Weeks: number } | null>(null);
+
+  const toClinicalRevenue = (e: any): ClinicalRevenue => ({
+    id: e._id || e.id,
+    date: e.date,
+    patientId: e.patientId,
+    patientName: e.patientName,
+    category: e.category,
+    amount: e.amount,
+    paymentMethod: e.paymentMethod,
+    project: e.project || 'OPD',
+  });
+
+  const loadLedger = async () => {
+    setLedgerBusy(true);
+    try {
+      const [blocks, verify, anchorData] = await Promise.all([
+        api.getAuditLog(100),
+        api.verifyLedger(),
+        api.getAnchors(),
+      ]);
+      setAuditLog(
+        blocks.map((b) => ({
+          id: b._id,
+          blockNumber: b.blockNumber,
+          action: b.action,
+          actor: b.actor,
+          timestamp: b.timestamp || b.createdAt,
+          hash: b.hash,
+          category: b.category,
+        }))
+      );
+      setVerification(verify);
+      setAnchors(anchorData.anchors);
+      setChainEnabled(anchorData.chainEnabled);
+    } catch (err) {
+      console.error('Failed to load ledger:', err);
+    } finally {
+      setLedgerBusy(false);
+    }
+  };
+
+  const handleAnchor = async () => {
+    setAnchoring(true);
+    setLedgerMessage(null);
+    try {
+      const a = await api.anchorLedger();
+      setLedgerMessage(
+        a.status === 'anchored'
+          ? `Merkle root of blocks #${a.fromBlock}–#${a.toBlock} written to ${a.network} (tx ${shortHash(a.txHash || '')})`
+          : `Merkle root of blocks #${a.fromBlock}–#${a.toBlock} sealed locally (add chain keys to publish on Polygon)`
+      );
+      await loadLedger();
+    } catch (err) {
+      setLedgerMessage(err instanceof Error ? err.message : 'Anchoring failed');
+    } finally {
+      setAnchoring(false);
+    }
+  };
+
+  const handleSaveEntry = async () => {
+    const amount = Number(newEntry.amount);
+    if (!amount || amount <= 0) {
+      alert('Please enter an amount greater than 0.');
+      return;
+    }
+    setSavingEntry(true);
+    try {
+      const saved = await api.addClinicalRevenue({ ...newEntry, amount, patientName: newEntry.patientName || undefined });
+      setClinicalRegistry((prev) => [toClinicalRevenue(saved), ...prev]);
+      setNewEntry(emptyEntry);
+      setIsAddModalOpen(false);
+      loadLedger();
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to save entry');
+    } finally {
+      setSavingEntry(false);
+    }
+  };
+
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
@@ -159,9 +252,14 @@ export default function AdminDashboard({ auditLog }: AdminDashboardProps) {
     setIsExportMenuOpen(false);
   };
 
-  const handleDeleteClinicalRevenue = (id: string) => {
-    if (confirm('Are you sure you want to delete this revenue entry?')) {
-      setClinicalRegistry(prev => prev.filter(entry => entry.id !== id));
+  const handleDeleteClinicalRevenue = async (id: string) => {
+    if (!confirm('Are you sure you want to delete this revenue entry? The deletion is recorded on the ledger.')) return;
+    try {
+      await api.deleteClinicalRevenue(id);
+      setClinicalRegistry((prev) => prev.filter((entry) => entry.id !== id));
+      loadLedger();
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to delete entry');
     }
   };
 
@@ -175,6 +273,8 @@ export default function AdminDashboard({ auditLog }: AdminDashboardProps) {
           api.getRevenue(),
           api.getForecast()
         ]);
+        api.getClinicalRevenue().then((rows) => setClinicalRegistry(rows.map(toClinicalRevenue))).catch(() => {});
+        loadLedger();
         
         // Format the patients for the Smart Queue
         const formattedQueue = patientsData.map((p: any) => {
@@ -192,13 +292,14 @@ export default function AdminDashboard({ auditLog }: AdminDashboardProps) {
         });
 
         setLiveQueue(formattedQueue);
-        // Map old clinicRevenue into mock split categories for the updated chart
+        // Registry-based revenue carries a real consultation/procedure split; seeded demo rows do not.
         setRevenue(revenueData.map((r: any) => ({
           day: r.day,
-          consultationRevenue: r.clinicRevenue * 0.6,
-          procedureRevenue: r.clinicRevenue * 0.4
+          consultationRevenue: r.consultationRevenue ?? r.clinicRevenue * 0.6,
+          procedureRevenue: r.procedureRevenue ?? r.clinicRevenue * 0.4,
         })));
         setForecast(forecastData);
+        if (forecastData[0]?.upcomingDeliveries) setUpcomingDeliveries(forecastData[0].upcomingDeliveries);
       } catch (error) {
         console.error("Error fetching admin data:", error);
       } finally {
@@ -333,7 +434,10 @@ export default function AdminDashboard({ auditLog }: AdminDashboardProps) {
             </div>
             <div>
               <h3 className="font-serif text-xl text-ink-900">AI Inventory Forecaster</h3>
-              <p className="text-xs text-ink-400">Current stock vs. forecasted demand (by EDD)</p>
+              <p className="text-xs text-ink-400">
+                Holt's exponential smoothing on dispensing history
+                {upcomingDeliveries ? ` · ${upcomingDeliveries.next4Weeks} deliveries due in 4 weeks` : ''}
+              </p>
             </div>
           </div>
           <ResponsiveContainer width="100%" height={260}>
@@ -366,7 +470,7 @@ export default function AdminDashboard({ auditLog }: AdminDashboardProps) {
                 stroke="#9E5B43"
                 strokeWidth={2.5}
                 dot={{ fill: '#9E5B43', r: 4 }}
-                name="Current Stock"
+                name="Stock (projected ahead)"
               />
               <Line
                 type="monotone"
@@ -376,6 +480,14 @@ export default function AdminDashboard({ auditLog }: AdminDashboardProps) {
                 strokeDasharray="5 5"
                 dot={{ fill: '#547A5F', r: 4 }}
                 name="Forecasted Demand"
+              />
+              <Line
+                type="monotone"
+                dataKey="actualDemand"
+                stroke="#C9A227"
+                strokeWidth={2.5}
+                dot={{ fill: '#C9A227', r: 4 }}
+                name="Actual Dispensed"
               />
             </LineChart>
           </ResponsiveContainer>
@@ -591,7 +703,11 @@ export default function AdminDashboard({ auditLog }: AdminDashboardProps) {
             <div className="space-y-4">
               <div>
                 <label className="label-text mb-1 block">Category</label>
-                <select className="input-field bg-white">
+                <select
+                  className="input-field bg-white"
+                  value={newEntry.category}
+                  onChange={(e) => setNewEntry({ ...newEntry, category: e.target.value as ClinicalRevenueCategory })}
+                >
                   <option>Consultation</option>
                   <option>Procedure/Surgery</option>
                   <option>IPD & Room Rent</option>
@@ -602,11 +718,22 @@ export default function AdminDashboard({ auditLog }: AdminDashboardProps) {
               <div className="grid grid-cols-2 gap-4">
                 <div>
                   <label className="label-text mb-1 block">Amount (₹)</label>
-                  <input type="number" className="input-field" placeholder="e.g. 1500" />
+                  <input
+                    type="number"
+                    min="1"
+                    className="input-field"
+                    placeholder="e.g. 1500"
+                    value={newEntry.amount}
+                    onChange={(e) => setNewEntry({ ...newEntry, amount: e.target.value })}
+                  />
                 </div>
                 <div>
                   <label className="label-text mb-1 block">Payment Method</label>
-                  <select className="input-field bg-white">
+                  <select
+                    className="input-field bg-white"
+                    value={newEntry.paymentMethod}
+                    onChange={(e) => setNewEntry({ ...newEntry, paymentMethod: e.target.value })}
+                  >
                     <option>UPI</option>
                     <option>Cash</option>
                     <option>Card</option>
@@ -617,11 +744,21 @@ export default function AdminDashboard({ auditLog }: AdminDashboardProps) {
               <div className="grid grid-cols-2 gap-4">
                 <div>
                   <label className="label-text mb-1 block">Patient Name (Optional)</label>
-                  <input type="text" className="input-field" placeholder="Patient Name" />
+                  <input
+                    type="text"
+                    className="input-field"
+                    placeholder="Patient Name"
+                    value={newEntry.patientName}
+                    onChange={(e) => setNewEntry({ ...newEntry, patientName: e.target.value })}
+                  />
                 </div>
                 <div>
                   <label className="label-text mb-1 block">Project / Dept</label>
-                  <select className="input-field bg-white">
+                  <select
+                    className="input-field bg-white"
+                    value={newEntry.project}
+                    onChange={(e) => setNewEntry({ ...newEntry, project: e.target.value })}
+                  >
                     <option>OPD</option>
                     <option>Maternity</option>
                     <option>General Ward</option>
@@ -632,8 +769,12 @@ export default function AdminDashboard({ auditLog }: AdminDashboardProps) {
             </div>
             <div className="flex justify-end gap-3 mt-6 pt-4 border-t border-beige-100">
               <button onClick={() => setIsAddModalOpen(false)} className="btn-ghost px-5 py-2">Cancel</button>
-              <button onClick={() => setIsAddModalOpen(false)} className="btn-sage px-5 py-2 flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4" /> Save Entry
+              <button
+                onClick={handleSaveEntry}
+                disabled={savingEntry}
+                className="btn-sage px-5 py-2 flex items-center gap-2 disabled:opacity-60"
+              >
+                {savingEntry ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />} Save Entry
               </button>
             </div>
           </div>
@@ -648,17 +789,77 @@ export default function AdminDashboard({ auditLog }: AdminDashboardProps) {
             <h3 className="font-serif text-xl text-white">Blockchain Audit Log</h3>
             <span className="text-xs text-white/40 font-mono ml-2">— immutable EMR ledger</span>
           </div>
-          <div className="flex items-center gap-2">
-            <span className="flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full bg-sage-500/20 text-sage-400 font-medium">
-              <span className="w-2 h-2 rounded-full bg-sage-400 animate-pulse" />
-              Chain Verified
-            </span>
+          <div className="flex flex-wrap items-center gap-2">
+            {verification === null ? (
+              <span className="flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full bg-white/10 text-white/60 font-medium">
+                <Loader2 className="w-3.5 h-3.5 animate-spin" /> Verifying chain…
+              </span>
+            ) : verification.valid ? (
+              <span
+                title={`Every hash recomputed at ${new Date(verification.checkedAt || Date.now()).toLocaleTimeString()}`}
+                className="flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full bg-sage-500/20 text-sage-400 font-medium"
+              >
+                <span className="w-2 h-2 rounded-full bg-sage-400 animate-pulse" />
+                Chain Verified
+              </span>
+            ) : (
+              <span
+                title={verification.reason}
+                className="flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full bg-red-500/20 text-red-300 font-medium"
+              >
+                <ShieldAlert className="w-3.5 h-3.5" />
+                Tampering detected at block #{verification.invalidBlock}
+              </span>
+            )}
             <span className="flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full bg-white/10 text-white/60 font-medium">
               <ShieldCheck className="w-3.5 h-3.5" />
-              {auditLog.length} blocks
+              {verification?.totalBlocks ?? auditLog.length} blocks
             </span>
+            <button
+              onClick={loadLedger}
+              disabled={ledgerBusy}
+              title="Re-verify the chain"
+              className="p-1.5 rounded-full bg-white/10 text-white/60 hover:bg-white/20 disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${ledgerBusy ? 'animate-spin' : ''}`} />
+            </button>
+            <button
+              onClick={handleAnchor}
+              disabled={anchoring}
+              title={chainEnabled ? 'Publish the Merkle root of new blocks on Polygon' : 'Seal the Merkle root of new blocks (add chain keys to publish on Polygon)'}
+              className="flex items-center gap-1.5 text-xs px-3 py-1 rounded-full bg-sage-500 text-white font-medium hover:bg-sage-600 disabled:opacity-60"
+            >
+              {anchoring ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <AnchorIcon className="w-3.5 h-3.5" />}
+              {chainEnabled ? 'Anchor on Polygon' : 'Seal Merkle root'}
+            </button>
           </div>
         </div>
+
+        {(anchors.length > 0 || ledgerMessage) && (
+          <div className="px-6 py-3 border-b border-white/10 font-mono text-xs text-white/60 space-y-1">
+            {ledgerMessage && <p className="text-sage-300">{ledgerMessage}</p>}
+            {anchors[0] && (
+              <p className="flex flex-wrap items-center gap-x-2">
+                <span className="text-white/40">Last anchor:</span>
+                <span>blocks #{anchors[0].fromBlock}–#{anchors[0].toBlock}</span>
+                <span className="text-white/40">· Merkle root</span>
+                <span className="text-sage-400">{shortHash(anchors[0].merkleRoot, 14, 8)}</span>
+                {anchors[0].status === 'anchored' && anchors[0].explorerUrl ? (
+                  <a
+                    href={anchors[0].explorerUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="flex items-center gap-1 text-blue-400 hover:underline"
+                  >
+                    on {anchors[0].network} <ExternalLink className="w-3 h-3" />
+                  </a>
+                ) : (
+                  <span className="text-white/40">· sealed locally</span>
+                )}
+              </p>
+            )}
+          </div>
+        )}
 
         <div className="p-6 max-h-[420px] overflow-y-auto terminal-scroll font-mono text-sm space-y-2">
           {auditLog.map((entry, idx) => {
@@ -674,6 +875,7 @@ export default function AdminDashboard({ auditLog }: AdminDashboardProps) {
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-2 mb-1">
                     <Icon className={`w-3.5 h-3.5 ${colorClass}`} strokeWidth={1.5} />
+                    <span className="text-white/30">#{entry.blockNumber}</span>
                     <span className="text-white/90">{entry.action}</span>
                   </div>
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-white/40">

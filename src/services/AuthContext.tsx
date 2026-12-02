@@ -21,7 +21,8 @@ interface AuthContextValue {
     email: string,
     password: string,
     fullName: string,
-    role: Role
+    role: Role,
+    inviteCode?: string
   ) => Promise<{ error: string | null }>;
   signOut: () => void;
 }
@@ -69,9 +70,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const signUp = useCallback(
-    async (email: string, password: string, fullName: string, role: Role) => {
+    async (email: string, password: string, fullName: string, role: Role, inviteCode?: string) => {
       try {
-        const { token, user: u } = await api.signUp(email, password, fullName, role);
+        const { token, user: u } = await api.signUp(email, password, fullName, role, inviteCode);
         setToken(token);
         setUser(toAppUser(u));
         return { error: null };
@@ -81,6 +82,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     },
     []
   );
+
+  // A 401 from any API call means the token expired — return to the sign-in screen.
+  useEffect(() => {
+    const onExpired = () => setUser(null);
+    window.addEventListener('auth:expired', onExpired);
+    return () => window.removeEventListener('auth:expired', onExpired);
+  }, []);
 
   const signOut = useCallback(() => {
     clearToken();

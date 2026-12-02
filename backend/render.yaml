@@ -11,5 +11,11 @@ services:
         sync: false
       - key: FRONTEND_URL
         sync: false
+      - key: ADMIN_INVITE_CODE
+        sync: false
+      - key: CHAIN_RPC_URL
+        sync: false
+      - key: CHAIN_PRIVATE_KEY
+        sync: false
       - key: PORT
         value: 10000
