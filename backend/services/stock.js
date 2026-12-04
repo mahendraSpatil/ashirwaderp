@@ -1,5 +1,6 @@
 import { Medicine, Batch } from '../models/Medicine.js';
 import { StockMovement } from '../models/StockMovement.js';
+import { invalidateForecastCache } from './forecast.js';
 
 const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -87,6 +88,7 @@ export async function deductFifo({ medicineName, quantity, prescriptionId, by })
         by,
       }))
     );
+    invalidateForecastCache();
     return {
       medicine: medicine.medicineName,
       quantityDeducted: qty,
@@ -105,6 +107,7 @@ export async function deductFifo({ medicineName, quantity, prescriptionId, by })
 export async function recordMovement(doc) {
   try {
     await StockMovement.create(doc);
+    invalidateForecastCache();
   } catch (err) {
     console.error('[stock] failed to record movement:', err.message);
   }

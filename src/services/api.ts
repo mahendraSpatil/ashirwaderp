@@ -14,6 +14,16 @@ export function clearToken(): void {
   localStorage.removeItem(TOKEN_KEY);
 }
 
+/** Lightweight ping used to wake the backend (Render free plan sleeps when idle). */
+export async function pingServer(): Promise<boolean> {
+  try {
+    const res = await fetch(`${API_BASE}/health`);
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 async function apiRequest<T>(
   path: string,
   options: RequestInit = {}
@@ -165,6 +175,17 @@ export const api = {
   // Re-hash a stored document on the server and compare with the ledger
   verifyDocument: (patientId: string, docId: string) =>
     apiRequest<DocumentVerification>(`/patients/${patientId}/documents/${docId}/verify`),
+
+  // The file behind a document, fetched only when it is opened (the patient list carries no files)
+  getDocumentFile: async (patientId: string, docId: string): Promise<Blob | null> => {
+    const token = getToken();
+    const res = await fetch(`${API_BASE}/patients/${patientId}/documents/${docId}/file`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`Could not load the file (${res.status})`);
+    return res.blob();
+  },
 
   getPatientRisk: (patientId: string) =>
     apiRequest<{ level: string; reasons: string[] }>(`/patients/${patientId}/risk`),

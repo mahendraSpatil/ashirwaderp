@@ -13,8 +13,12 @@ const app = createApp();
 // Try to connect to MongoDB; if it fails, start the server in 'offline' mode
 mongoose
   .connect(MONGODB_URI)
-  .then(() => {
+  .then(async () => {
     console.log('Connected to MongoDB');
+    // Move any scan files still embedded in patient records into their own collection
+    // (one-off; does nothing once done). Runs in the background so startup isn't delayed.
+    const { migrateEmbeddedDocuments } = await import('./services/documents.js');
+    migrateEmbeddedDocuments().catch((err) => console.error('[documents] migration failed:', err.message));
   })
   .catch((err) => {
     console.warn('MongoDB connection error:', err.message);

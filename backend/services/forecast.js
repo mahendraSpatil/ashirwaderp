@@ -101,7 +101,22 @@ function weekStart(now, weeksAgo) {
 
 const label = (d) => d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
 
-export async function forecastInventory({ now = new Date(), historyWeeks = 12, horizon = 6, demandWeeks = 4 } = {}) {
+// The forecast only changes when stock moves or a patient is added, so it is cached for a short
+// time and dropped immediately whenever stock changes (see services/stock.js).
+const CACHE_MS = 60_000;
+let cache = null;
+export function invalidateForecastCache() {
+  cache = null;
+}
+
+export async function forecastInventory(options = {}) {
+  if (!options.now && cache && Date.now() - cache.at < CACHE_MS) return cache.value;
+  const value = await computeForecast(options);
+  if (!options.now) cache = { at: Date.now(), value };
+  return value;
+}
+
+async function computeForecast({ now = new Date(), historyWeeks = 12, horizon = 6, demandWeeks = 4 } = {}) {
   const leadTimeDays = Number(process.env.FORECAST_LEAD_TIME_DAYS || 7);
   const historyStart = weekStart(now, historyWeeks);
 

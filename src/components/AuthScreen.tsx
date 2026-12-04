@@ -28,29 +28,48 @@ import {
 } from 'lucide-react';
 import type { Role } from '@/types';
 import { useAuth } from '@/services/AuthContext';
+import { preloadDashboard } from '@/services/preload';
 
 // ─── Interactive Hooks (landing page only) ───────────────────────────
 
-/** Tracks mouse position relative to an element, returns -1 to 1 normalized coords */
+/**
+ * Mouse parallax without React re-renders: the pointer position (-1..1) is written as the CSS
+ * variables --px / --py on the element once per animation frame, and children use them in
+ * calc() transforms. (Using React state here re-rendered the whole page on every mouse move.)
+ */
 function useMouseParallax() {
   const ref = useRef<HTMLDivElement>(null);
-  const [coords, setCoords] = useState({ x: 0, y: 0 });
 
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
+    let frame = 0;
+    let lastX = 0;
+    let lastY = 0;
     const handleMove = (e: MouseEvent) => {
-      const rect = el.getBoundingClientRect();
-      const x = ((e.clientX - rect.left) / rect.width - 0.5) * 2;
-      const y = ((e.clientY - rect.top) / rect.height - 0.5) * 2;
-      setCoords({ x, y });
+      lastX = e.clientX;
+      lastY = e.clientY;
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        const rect = el.getBoundingClientRect();
+        el.style.setProperty('--px', (((lastX - rect.left) / rect.width - 0.5) * 2).toFixed(3));
+        el.style.setProperty('--py', (((lastY - rect.top) / rect.height - 0.5) * 2).toFixed(3));
+      });
     };
-    el.addEventListener('mousemove', handleMove);
-    return () => el.removeEventListener('mousemove', handleMove);
+    el.addEventListener('mousemove', handleMove, { passive: true });
+    return () => {
+      el.removeEventListener('mousemove', handleMove);
+      if (frame) cancelAnimationFrame(frame);
+    };
   }, []);
 
-  return { ref, coords };
+  return { ref };
 }
+
+/** translate() driven by the --px / --py variables set by useMouseParallax */
+const parallax = (x: number, y: number) =>
+  `translate(calc(var(--px, 0) * ${x}px), calc(var(--py, 0) * ${y}px))`;
 
 /** Scroll-triggered reveal — fades/slides element in when it enters viewport */
 function useScrollReveal<T extends HTMLElement>(threshold = 0.15) {
@@ -76,33 +95,39 @@ function useScrollReveal<T extends HTMLElement>(threshold = 0.15) {
   return { ref, revealed };
 }
 
-/** Interactive 3D tilt on hover — for image showcase cards */
+/** Interactive 3D tilt on hover — applied straight to the element, so the page doesn't re-render */
+const NO_STYLE: React.CSSProperties = {};
 function useTilt(intensity = 8) {
   const ref = useRef<HTMLDivElement>(null);
-  const [style, setStyle] = useState<React.CSSProperties>({});
+  const frame = useRef(0);
 
   const handleMove = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     const el = ref.current;
     if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const x = (e.clientX - rect.left) / rect.width;
-    const y = (e.clientY - rect.top) / rect.height;
-    const rotateX = (y - 0.5) * -intensity;
-    const rotateY = (x - 0.5) * intensity;
-    setStyle({
-      transform: `perspective(600px) rotateX(${rotateX}deg) rotateY(${rotateY}deg) scale(1.02)`,
-      transition: 'transform 0.15s ease-out',
+    const { clientX, clientY } = e;
+    if (frame.current) return;
+    frame.current = requestAnimationFrame(() => {
+      frame.current = 0;
+      const rect = el.getBoundingClientRect();
+      const x = (clientX - rect.left) / rect.width;
+      const y = (clientY - rect.top) / rect.height;
+      el.style.transition = 'transform 0.15s ease-out';
+      el.style.transform = `perspective(600px) rotateX(${(y - 0.5) * -intensity}deg) rotateY(${(x - 0.5) * intensity}deg) scale(1.02)`;
     });
   }, [intensity]);
 
   const handleLeave = useCallback(() => {
-    setStyle({
-      transform: 'perspective(600px) rotateX(0) rotateY(0) scale(1)',
-      transition: 'transform 0.5s cubic-bezier(0.25, 1, 0.5, 1)',
-    });
+    const el = ref.current;
+    if (!el) return;
+    if (frame.current) {
+      cancelAnimationFrame(frame.current);
+      frame.current = 0;
+    }
+    el.style.transition = 'transform 0.5s cubic-bezier(0.25, 1, 0.5, 1)';
+    el.style.transform = 'perspective(600px) rotateX(0) rotateY(0) scale(1)';
   }, []);
 
-  return { ref, style, handleMove, handleLeave };
+  return { ref, style: NO_STYLE, handleMove, handleLeave };
 }
 
 const roleCards: {
@@ -325,6 +350,7 @@ export default function AuthScreen() {
 
   const handleSelectRole = (role: Role) => {
     setSelectedRole(role);
+    preloadDashboard(role);
     setMode('signin');
     setError(null);
   };
@@ -401,15 +427,15 @@ export default function AuthScreen() {
           {/* Parallax background blobs — shift with mouse */}
           <div
             className="absolute top-0 -left-20 w-96 h-96 bg-terracotta-200/20 rounded-full blur-3xl animate-float-slow"
-            style={{ transform: `translate(${heroParallax.coords.x * -20}px, ${heroParallax.coords.y * -15}px)` }}
+            style={{ transform: parallax(-20, -15) }}
           />
           <div
             className="absolute bottom-0 -right-20 w-96 h-96 bg-sage-200/20 rounded-full blur-3xl animate-float"
-            style={{ transform: `translate(${heroParallax.coords.x * 25}px, ${heroParallax.coords.y * 20}px)` }}
+            style={{ transform: parallax(25, 20) }}
           />
           <div
             className="absolute top-1/3 left-1/2 w-72 h-72 bg-terracotta-100/10 rounded-full blur-3xl"
-            style={{ transform: `translate(${heroParallax.coords.x * -10}px, ${heroParallax.coords.y * -10}px)` }}
+            style={{ transform: parallax(-10, -10) }}
           />
 
           <div className="relative z-10 max-w-7xl mx-auto grid lg:grid-cols-2 gap-12 items-center w-full">
@@ -468,7 +494,7 @@ export default function AuthScreen() {
               className="relative animate-fade-in"
               style={{
                 animationDelay: '200ms',
-                transform: `translate(${heroParallax.coords.x * 8}px, ${heroParallax.coords.y * 6}px)`,
+                transform: parallax(8, 6),
                 transition: 'transform 0.3s ease-out',
               }}
             >
@@ -485,7 +511,7 @@ export default function AuthScreen() {
               <div
                 className="absolute -bottom-6 -left-6 glass rounded-2xl p-5 shadow-soft animate-float"
                 style={{
-                  transform: `translate(${heroParallax.coords.x * -12}px, ${heroParallax.coords.y * -8}px)`,
+                  transform: parallax(-12, -8),
                   transition: 'transform 0.4s ease-out',
                 }}
               >
@@ -504,7 +530,7 @@ export default function AuthScreen() {
               <div
                 className="absolute -top-4 -right-4 glass rounded-2xl p-4 shadow-soft animate-float-slow"
                 style={{
-                  transform: `translate(${heroParallax.coords.x * -15}px, ${heroParallax.coords.y * -10}px)`,
+                  transform: parallax(-15, -10),
                   transition: 'transform 0.4s ease-out',
                 }}
               >

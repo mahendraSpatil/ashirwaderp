@@ -36,6 +36,7 @@ import {
 } from 'lucide-react';
 import type { Prescription, PrescriptionStatus, AuditCategory, InventoryItem, PharmacyRevenue } from '@/types';
 import type { ForecastItem } from '@/services/api';
+import { usePolling, useChangeDetector } from '@/services/usePolling';
 import { api } from '@/services/api';
 
 interface PharmacyDashboardProps {
@@ -180,15 +181,21 @@ export default function PharmacyDashboard({
 
   const filteredRx = allPrescriptions.filter((rx) => rx.status === activeStep);
 
-  const fetchLiveData = async () => {
+  const hasChanged = useChangeDetector();
+
+  // full = also reload the AI forecast and revenue registry (on first load, after dispensing,
+  // or on manual refresh). The background refresh only needs stock and prescriptions.
+  const fetchLiveData = async (full = true) => {
     try {
       const [inventoryData, rxData, forecastData, revenueData] = await Promise.all([
-        api.getInventory().catch(() => []),
-        api.getPrescriptions().catch(() => []),
-        api.getInventoryForecast().catch(() => null),
-        api.getPharmacyRevenue().catch(() => []),
+        api.getInventory().catch(() => null),
+        api.getPrescriptions().catch(() => null),
+        full ? api.getInventoryForecast().catch(() => null) : Promise.resolve(null),
+        full ? api.getPharmacyRevenue().catch(() => null) : Promise.resolve(null),
       ]);
-      setPharmacyRevenue((revenueData || []).map(toPharmacyRevenue));
+      if (revenueData && hasChanged('revenue', revenueData)) {
+        setPharmacyRevenue(revenueData.map(toPharmacyRevenue));
+      }
 
       const formattedData: InventoryItem[] = (inventoryData || []).map((batch: any) => ({
         id: batch._id || batch.id,
@@ -203,7 +210,8 @@ export default function PharmacyDashboard({
         supplier: batch.supplier || '',
       }));
 
-      setInventory(formattedData);
+      // Skip re-rendering (and re-drawing charts) when nothing changed since the last refresh.
+      if (inventoryData && hasChanged('inventory', inventoryData)) setInventory(formattedData);
 
       const formattedRx: Prescription[] = (rxData || []).map((rx: any) => ({
         id: rx._id || rx.id,
@@ -220,10 +228,10 @@ export default function PharmacyDashboard({
             : rx.prescribedBy || 'Dr. Ananya Iyer',
         timestamp: rx.createdAt || rx.timestamp || new Date().toISOString(),
       }));
-      setLivePrescriptions(formattedRx);
+      if (rxData && hasChanged('prescriptions', rxData)) setLivePrescriptions(formattedRx);
 
       // AI forecast (Holt's exponential smoothing on dispensing history, computed by the server)
-      if (forecastData) {
+      if (forecastData && hasChanged('forecast', forecastData.items)) {
         setForecastItems(forecastData.items);
         setForecasts(
           forecastData.items.map((f) => ({
@@ -243,9 +251,8 @@ export default function PharmacyDashboard({
 
   useEffect(() => {
     fetchLiveData();
-    const interval = setInterval(fetchLiveData, 5000);
-    return () => clearInterval(interval);
   }, []);
+  usePolling(() => fetchLiveData(false), 10000);
 
   // Handle Form Submit: Add New Medicine & Batch
   const handleAddMedicineSubmit = async (e: React.FormEvent) => {
@@ -721,7 +728,7 @@ export default function PharmacyDashboard({
           {/* Primary Action Button to Add New Medicine & Stock */}
           <div className="flex items-center gap-3">
             <button
-              onClick={fetchLiveData}
+              onClick={() => fetchLiveData()}
               title="Refresh inventory"
               className="p-2.5 rounded-xl border border-beige-200 bg-white/70 hover:bg-beige-100 text-ink-600 transition-colors"
             >

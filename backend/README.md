@@ -15,6 +15,13 @@ npm test                 # 19 tests, uses an in-memory MongoDB (no setup needed)
 
 Demo logins after seeding (password `medichain123`): `doctor@`, `nurse@`, `pharmacist@`, `admin@medichain.com`.
 
+## Performance notes
+
+- Scan files are stored in their own `DocumentFile` collection. `GET /api/patients` never includes file contents; the viewer loads a file from `GET /api/patients/:id/documents/:docId/file` only when it's opened. On startup the server moves any files still embedded in old patient records (this is idempotent).
+- All responses are gzip-compressed.
+- The AI forecast is cached for 60 s and refreshed as soon as stock changes.
+- Render's free plan sleeps when idle. `.github/workflows/keep-alive.yml` pings `/api/health` every 10 minutes to keep it awake.
+
 ## Security
 
 - Every route except `/api/auth/*` and `/api/health` needs `Authorization: Bearer <token>`.

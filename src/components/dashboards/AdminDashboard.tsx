@@ -43,9 +43,6 @@ import {
 import type { AuditEntry, AuditCategory, ClinicalRevenue, ClinicalRevenueCategory } from '@/types';
 import { api, type LedgerVerification, type LedgerAnchor } from '@/services/api';
 import { shortHash } from '@/services/utils';
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
-import * as XLSX from 'xlsx';
 
 
 const priorityConfig: Record<
@@ -198,7 +195,12 @@ export default function AdminDashboard() {
   const [searchTerm, setSearchTerm] = useState('');
   const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
 
-  const handleExportPDF = () => {
+  // The PDF and Excel libraries are large, so they are only downloaded when someone exports.
+  const handleExportPDF = async () => {
+    const [{ default: jsPDF }, { default: autoTable }] = await Promise.all([
+      import('jspdf'),
+      import('jspdf-autotable'),
+    ]);
     const doc = new jsPDF();
     doc.text('Clinical Revenue Registry', 14, 15);
     doc.setFontSize(10);
@@ -229,7 +231,8 @@ export default function AdminDashboard() {
     setIsExportMenuOpen(false);
   };
 
-  const handleExportExcel = () => {
+  const handleExportExcel = async () => {
+    const XLSX = await import('xlsx');
     const filteredRegistry = clinicalRegistry.filter(entry => 
       entry.patientName?.toLowerCase().includes(searchTerm.toLowerCase()) || 
       entry.category.toLowerCase().includes(searchTerm.toLowerCase())

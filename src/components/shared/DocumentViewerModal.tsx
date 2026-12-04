@@ -17,6 +17,34 @@ export default function DocumentViewerModal({ viewingDoc, activePatient, onClose
   const patientKey = activePatient?.upid || activePatient?._id || activePatient?.id;
   const docId = viewingDoc?._id;
 
+  // Load the file itself only now that it is being viewed.
+  const [fileUrl, setFileUrl] = useState<string | null>(viewingDoc?.url || null);
+  const [fileLoading, setFileLoading] = useState(false);
+  useEffect(() => {
+    if (viewingDoc?.url) {
+      setFileUrl(viewingDoc.url);
+      return;
+    }
+    setFileUrl(null);
+    if (!patientKey || !docId) return;
+    let objectUrl: string | null = null;
+    let cancelled = false;
+    setFileLoading(true);
+    api
+      .getDocumentFile(patientKey, docId)
+      .then((blob) => {
+        if (cancelled || !blob) return;
+        objectUrl = URL.createObjectURL(blob);
+        setFileUrl(objectUrl);
+      })
+      .catch((e) => console.error('Failed to load document file:', e))
+      .finally(() => !cancelled && setFileLoading(false));
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [patientKey, docId, viewingDoc?.url]);
+
   // Ask the server to re-hash the stored file and compare it with the hash on the ledger.
   useEffect(() => {
     setCheck(null);
@@ -82,16 +110,21 @@ export default function DocumentViewerModal({ viewingDoc, activePatient, onClose
         )}
         
         <div className="flex-1 bg-beige-100/50 p-6 overflow-auto flex items-center justify-center min-h-[400px]">
-          {viewingDoc.url ? (
+          {fileLoading ? (
+            <div className="text-center text-ink-400">
+              <Loader2 className="w-10 h-10 mx-auto mb-3 animate-spin" strokeWidth={1.5} />
+              <p className="text-sm">Loading document…</p>
+            </div>
+          ) : fileUrl ? (
             viewingDoc.name.toLowerCase().endsWith('.pdf') ? (
               <iframe 
-                src={viewingDoc.url} 
+                src={fileUrl} 
                 className="w-full h-[600px] rounded-xl border border-beige-200 shadow-sm bg-white" 
                 title={viewingDoc.name} 
               />
             ) : viewingDoc.name.toLowerCase().match(/\.(jpeg|jpg|gif|png)$/) ? (
               <img 
-                src={viewingDoc.url} 
+                src={fileUrl} 
                 alt={viewingDoc.name} 
                 className="max-w-full max-h-[600px] rounded-xl shadow-sm object-contain" 
               />
@@ -99,7 +132,7 @@ export default function DocumentViewerModal({ viewingDoc, activePatient, onClose
               <div className="text-center text-ink-500">
                 <FileText className="w-16 h-16 mx-auto mb-4 opacity-50" strokeWidth={1} />
                 <p>Preview not available for this file type.</p>
-                <a href={viewingDoc.url} target="_blank" rel="noreferrer" className="text-terracotta-500 hover:underline mt-2 inline-block">Download File</a>
+                <a href={fileUrl} download={viewingDoc.name} target="_blank" rel="noreferrer" className="text-terracotta-500 hover:underline mt-2 inline-block">Download File</a>
               </div>
             )
           ) : (

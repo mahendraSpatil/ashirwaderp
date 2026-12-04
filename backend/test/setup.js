@@ -23,6 +23,7 @@ export async function stopDb() {
 }
 
 export async function clearDb() {
+  (await import('../services/forecast.js')).invalidateForecastCache();
   const collections = await mongoose.connection.db.collections();
   for (const c of collections) await c.deleteMany({});
 }

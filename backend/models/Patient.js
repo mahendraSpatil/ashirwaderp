@@ -23,7 +23,12 @@ const documentSchema = new mongoose.Schema(
       default: 'PCPNDT Record',
     },
     hash: { type: String, required: true },
+    // Legacy: file content as a base64 data URL. New uploads keep the bytes in DocumentFile
+    // (fileId) so the patient list stays small.
     url: { type: String },
+    fileId: { type: mongoose.Schema.Types.ObjectId, ref: 'DocumentFile' },
+    contentType: { type: String },
+    size: { type: Number },
     verified: { type: Boolean, default: true },
     uploadedBy: { type: mongoose.Schema.Types.Mixed, default: 'Nurse' },
     pcpndtCompliant: { type: Boolean, default: true },
@@ -74,6 +79,8 @@ patientSchema.virtual('waitMinutes').get(function() {
 
 patientSchema.set('toJSON', { virtuals: true });
 patientSchema.set('toObject', { virtuals: true });
+
+patientSchema.index({ createdAt: -1 });
 
 export const Patient = mongoose.model('Patient', patientSchema);
 

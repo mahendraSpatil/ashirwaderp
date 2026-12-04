@@ -9,6 +9,7 @@
     "test": "node --test --test-concurrency=1 test/unit.test.js test/api.test.js"
   },
   "dependencies": {
+    "compression": "^1.8.2",
     "cors": "^2.8.6",
     "dotenv": "^16.4.5",
     "ethers": "^6.17.0",

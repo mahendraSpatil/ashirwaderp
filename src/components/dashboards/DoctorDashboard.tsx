@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import type { Patient, Prescription, PrescriptionStatus } from '@/types';
 import { api } from '@/services/api'; // Imported the bridge!
+import { usePolling, useChangeDetector } from '@/services/usePolling';
 import DocumentViewerModal from '@/components/shared/DocumentViewerModal';
 
 interface DoctorDashboardProps {
@@ -47,10 +48,13 @@ export default function DoctorDashboard({ onPrescriptionSent }: DoctorDashboardP
   const [sentToast, setSentToast] = useState(false);
 
   // Fetch live patients
+  const hasChanged = useChangeDetector();
+
   const fetchPatients = async (silent = false) => {
     try {
       if (!silent) setLoading(true);
       const livePatients = await api.getPatients();
+      if (silent && !hasChanged('patients', livePatients)) return; // nothing new — skip re-render
       const formattedPatients = livePatients.map((p: any) => ({
         ...p,
         id: p._id || p.id,
@@ -77,11 +81,8 @@ export default function DoctorDashboard({ onPrescriptionSent }: DoctorDashboardP
 
   useEffect(() => {
     fetchPatients();
-    const interval = setInterval(() => {
-      fetchPatients(true);
-    }, 3000);
-    return () => clearInterval(interval);
   }, []);
+  usePolling(() => fetchPatients(true), 10000);
 
   const activePatient = patientList.find((p) => p.id === activePatientId);
 

@@ -1,5 +1,6 @@
 import express from 'express';
 import cors from 'cors';
+import compression from 'compression';
 import financeRoutes from './routes/finance.js';
 import authRoutes from './routes/auth.js';
 import prescriptionRoutes from './routes/prescriptions.js';
@@ -31,6 +32,8 @@ export function createApp() {
       credentials: true,
     })
   );
+  // gzip every response (JSON shrinks ~5-10x)
+  app.use(compression());
   // Large limit because PCPNDT scans are uploaded as base64 data URLs.
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ limit: '50mb', extended: true }));

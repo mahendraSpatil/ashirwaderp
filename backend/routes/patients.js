@@ -5,6 +5,8 @@ import { requireRole } from '../middleware/auth.js';
 import { assessRisk } from '../services/risk.js';
 import { logEvent } from '../services/events.js';
 import { AuditLog } from '../models/AuditLog.js';
+import { DocumentFile } from '../models/DocumentFile.js';
+import { parseDataUrl, sha256Hex, loadDocumentBytes, lightPatient, MAX_FILE_BYTES } from '../services/documents.js';
 
 const router = Router();
 const CLINICAL = ['nurse', 'doctor', 'admin'];
@@ -13,14 +15,6 @@ const CLINICAL = ['nurse', 'doctor', 'admin'];
 function getPatientFilter(param) {
   const isObjectId = /^[0-9a-fA-F]{24}$/.test(param);
   return isObjectId ? { $or: [{ _id: param }, { upid: param }] } : { upid: param };
-}
-
-/** SHA-256 of the bytes inside a data: URL, as 0x-prefixed hex. null if not a data URL. */
-export function hashDataUrl(url) {
-  const m = /^data:[^,]*?(;base64)?,(.*)$/s.exec(String(url || ''));
-  if (!m) return null;
-  const bytes = m[1] ? Buffer.from(m[2], 'base64') : Buffer.from(decodeURIComponent(m[2]), 'utf8');
-  return '0x' + crypto.createHash('sha256').update(bytes).digest('hex');
 }
 
 const normHash = (h) => (h ? '0x' + String(h).toLowerCase().replace(/^0x/, '') : '');
@@ -35,7 +29,8 @@ function applyRisk(patient, nurseLevel) {
 // GET /api/patients
 router.get('/', async (_req, res) => {
   try {
-    const patients = await Patient.find().sort({ createdAt: -1 });
+    // Never send file contents in the list — scans are fetched one at a time when opened.
+    const patients = await Patient.find().select('-documents.url').sort({ createdAt: -1 }).limit(500).lean();
     res.json(patients);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -91,7 +86,7 @@ router.post('/', requireRole(...CLINICAL), async (req, res) => {
       entityId: patient._id,
       data: { upid: patient.upid, riskLevel: patient.riskLevel, riskReasons: risk.reasons },
     });
-    res.status(201).json(patient);
+    res.status(201).json(lightPatient(patient));
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -113,7 +108,7 @@ router.get('/:id', async (req, res) => {
   try {
     const patient = await Patient.findOne(getPatientFilter(req.params.id));
     if (!patient) return res.status(404).json({ error: 'Patient not found' });
-    res.json(patient);
+    res.json(lightPatient(patient));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -148,7 +143,7 @@ router.post('/:id/vitals', requireRole(...CLINICAL), async (req, res) => {
     const patient = await Patient.findOne(getPatientFilter(req.params.id));
     if (!patient) return res.status(404).json({ error: 'Patient not found' });
     await recordVitals(req, patient, req.body);
-    res.status(201).json(patient);
+    res.status(201).json(lightPatient(patient));
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -161,7 +156,11 @@ router.post('/:id/documents', requireRole(...CLINICAL), async (req, res) => {
     if (!patient) return res.status(404).json({ error: 'Patient not found' });
 
     const clientHash = normHash(req.body.hash);
-    const serverHash = hashDataUrl(req.body.url);
+    const parsed = parseDataUrl(req.body.url);
+    if (parsed && parsed.bytes.length > MAX_FILE_BYTES) {
+      return res.status(413).json({ error: 'File is larger than 15 MB' });
+    }
+    const serverHash = parsed ? sha256Hex(parsed.bytes) : null;
     if (serverHash && clientHash && clientHash !== serverHash) {
       return res.status(422).json({
         error: 'Document hash mismatch — the file changed between the browser and the server. Please upload again.',
@@ -174,11 +173,25 @@ router.post('/:id/documents', requireRole(...CLINICAL), async (req, res) => {
       return res.status(400).json({ error: 'A SHA-256 hash or the file content (data URL) is required' });
     }
 
+    // File bytes live in their own collection; the patient record only keeps a reference.
+    const file = parsed
+      ? await DocumentFile.create({
+          patient: patient._id,
+          name: req.body.name,
+          contentType: parsed.contentType,
+          size: parsed.bytes.length,
+          sha256: hash,
+          data: parsed.bytes,
+        })
+      : null;
+
     const newDoc = {
       name: req.body.name || 'Document.pdf',
       type: req.body.type || 'PCPNDT Record',
       hash,
-      url: req.body.url || '',
+      fileId: file?._id,
+      contentType: parsed?.contentType,
+      size: parsed?.bytes.length,
       verified: Boolean(serverHash),
       pcpndtCompliant: req.body.pcpndtCompliant !== false,
       uploadedBy: req.user.name,
@@ -194,9 +207,27 @@ router.post('/:id/documents', requireRole(...CLINICAL), async (req, res) => {
       entityId: saved._id,
       data: { upid: patient.upid, documentId: String(saved._id), name: newDoc.name, sha256: hash },
     });
-    res.status(201).json(patient);
+    res.status(201).json(lightPatient(patient));
   } catch (err) {
     res.status(400).json({ error: err.message });
+  }
+});
+
+// GET /api/patients/:id/documents/:docId/file — the file itself, fetched only when someone opens it
+router.get('/:id/documents/:docId/file', async (req, res) => {
+  try {
+    const patient = await Patient.findOne(getPatientFilter(req.params.id));
+    if (!patient) return res.status(404).json({ error: 'Patient not found' });
+    const doc = patient.documents.id(req.params.docId);
+    if (!doc) return res.status(404).json({ error: 'Document not found' });
+    const file = await loadDocumentBytes(doc);
+    if (!file) return res.status(404).json({ error: 'No file stored for this document' });
+    // Content never changes for a given document, so the browser may keep it.
+    res.set('Cache-Control', 'private, max-age=86400, immutable');
+    res.set('Content-Disposition', `inline; filename="${encodeURIComponent(doc.name)}"`);
+    res.type(file.contentType || 'application/octet-stream').send(file.bytes);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -208,7 +239,8 @@ router.get('/:id/documents/:docId/verify', async (req, res) => {
     const doc = patient.documents.id(req.params.docId);
     if (!doc) return res.status(404).json({ error: 'Document not found' });
 
-    const recomputed = hashDataUrl(doc.url);
+    const file = await loadDocumentBytes(doc);
+    const recomputed = file ? sha256Hex(file.bytes) : null;
     const block = await AuditLog.findOne({ entityType: 'document', entityId: String(doc._id) }).lean();
     const ledgerHash = block?.data?.sha256 || null;
     res.json({
@@ -262,7 +294,7 @@ router.put('/:id', requireRole(...CLINICAL), async (req, res) => {
       }
     }
 
-    res.json(patient);
+    res.json(lightPatient(patient));
   } catch (err) {
     res.status(400).json({ error: err.message });
   }

@@ -14,7 +14,7 @@ router.get('/', async (req, res) => {
   try {
     const filter = {};
     if (req.query.status) filter.status = String(req.query.status);
-    const prescriptions = await Prescription.find(filter).sort({ createdAt: -1 });
+    const prescriptions = await Prescription.find(filter).sort({ createdAt: -1 }).limit(500).lean();
     res.json(prescriptions);
   } catch (err) {
     res.status(500).json({ error: err.message });

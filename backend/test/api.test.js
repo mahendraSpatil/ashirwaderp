@@ -9,6 +9,8 @@ import { StockMovement } from '../models/StockMovement.js';
 import { Patient } from '../models/Patient.js';
 import { PharmacyRevenue } from '../models/Finance.js';
 import { verifyChain } from '../services/ledger.js';
+import { DocumentFile } from '../models/DocumentFile.js';
+import { migrateEmbeddedDocuments } from '../services/documents.js';
 
 let app;
 before(async () => { app = await startDb(); });
@@ -148,10 +150,49 @@ test('document hashes are recomputed by the server and can be re-verified', asyn
   assert.equal(v.body.verified, true);
   assert.ok(v.body.ledgerBlock >= 1);
 
-  await Patient.updateOne({ upid: p.body.upid }, { $set: { 'documents.0.url': 'data:application/pdf;base64,' + Buffer.from('edited').toString('base64') } });
+  // the file is served on demand, byte for byte
+  const file = await request(app).get(`/api/patients/${p.body.upid}/documents/${doc._id}/file`).set(auth('doctor')).buffer(true).parse((res, cb) => {
+    const chunks = [];
+    res.on('data', (c) => chunks.push(c));
+    res.on('end', () => cb(null, Buffer.concat(chunks)));
+  });
+  assert.equal(file.status, 200);
+  assert.equal(file.headers['content-type'], 'application/pdf');
+  assert.ok(Buffer.compare(file.body, bytes) === 0);
+
+  await DocumentFile.updateOne({ _id: doc.fileId }, { $set: { data: Buffer.from('edited') } });
   v = await request(app).get(`/api/patients/${p.body.upid}/documents/${doc._id}/verify`).set(auth('doctor'));
   assert.equal(v.body.fileIntact, false);
   assert.equal(v.body.verified, false);
+});
+
+test('patient list never carries file contents', async () => {
+  const p = await request(app).post('/api/patients').set(auth('nurse')).send({ name: 'Big Scan', age: 30 });
+  const big = Buffer.alloc(2 * 1024 * 1024, 7); // 2 MB scan
+  const sha = '0x' + crypto.createHash('sha256').update(big).digest('hex');
+  await request(app).post(`/api/patients/${p.body.upid}/documents`).set(auth('nurse')).send({ name: 'scan.png', url: 'data:image/png;base64,' + big.toString('base64'), hash: sha });
+  const list = await request(app).get('/api/patients').set(auth('doctor'));
+  assert.equal(list.body[0].documents.length, 1);
+  assert.equal(list.body[0].documents[0].url, undefined);
+  assert.ok(JSON.stringify(list.body).length < 5000, 'list stays tiny');
+  // compressed responses
+  const gz = await request(app).get('/api/patients').set(auth('doctor')).set('Accept-Encoding', 'gzip');
+  assert.ok(gz.status === 200);
+});
+
+test('legacy embedded files are migrated out of patient records', async () => {
+  const bytes = Buffer.from('old scan');
+  const legacy = await Patient.create({
+    upid: 'MC-OLD-1', name: 'Old', age: 30, edd: new Date(),
+    documents: [{ name: 'old.pdf', hash: '0x' + crypto.createHash('sha256').update(bytes).digest('hex'), url: 'data:application/pdf;base64,' + bytes.toString('base64') }],
+  });
+  assert.equal(await migrateEmbeddedDocuments({ log: () => {} }), 1);
+  assert.equal(await migrateEmbeddedDocuments({ log: () => {} }), 0); // idempotent
+  const after = await Patient.findById(legacy._id).lean();
+  assert.equal(after.documents[0].url, '');
+  assert.ok(after.documents[0].fileId);
+  const v = await request(app).get(`/api/patients/MC-OLD-1/documents/${after.documents[0]._id}/verify`).set(auth('doctor'));
+  assert.equal(v.body.fileIntact, true);
 });
 
 // ---------- FIFO dispensing & billing ----------
