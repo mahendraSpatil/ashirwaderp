@@ -120,11 +120,17 @@ async function computeForecast({ now = new Date(), historyWeeks = 12, horizon = 
   const leadTimeDays = Number(process.env.FORECAST_LEAD_TIME_DAYS || 7);
   const historyStart = weekStart(now, historyWeeks);
 
-  const [medicines, batches, movements, firstMoves] = await Promise.all([
+  // Every query this forecast needs, sent together (one round trip)
+  const in4 = new Date(now.getTime() + 4 * WEEK);
+  const in8 = new Date(now.getTime() + 8 * WEEK);
+  const [medicines, batches, movements, firstMoves, allMoves, next4Weeks, next8Weeks] = await Promise.all([
     Medicine.find().lean(),
     Batch.find().lean(),
     StockMovement.find({ type: 'dispense', at: { $gte: historyStart, $lte: now } }).lean(),
     StockMovement.aggregate([{ $group: { _id: '$medicine', first: { $min: '$at' } } }]),
+    StockMovement.find({ at: { $gte: weekStart(now, 4) } }).lean(),
+    Patient.countDocuments({ edd: { $gte: now, $lte: in4 } }),
+    Patient.countDocuments({ edd: { $gte: now, $lte: in8 } }),
   ]);
   const firstMoveBy = new Map(firstMoves.map((f) => [String(f._id), f.first]));
 
@@ -186,7 +192,6 @@ async function computeForecast({ now = new Date(), historyWeeks = 12, horizon = 
 
   // Clinic-wide weekly view for the admin chart: last 4 weeks actual + forecast weeks.
   const totalStock = items.reduce((s, i) => s + i.currentStock, 0);
-  const allMoves = await StockMovement.find({ at: { $gte: weekStart(now, 4) } }).lean();
   const summary = [];
   for (let w = 4; w >= 1; w--) {
     const start = weekStart(now, w);
@@ -210,12 +215,6 @@ async function computeForecast({ now = new Date(), historyWeeks = 12, horizon = 
     projected -= demand;
   }
 
-  const in4 = new Date(now.getTime() + 4 * WEEK);
-  const in8 = new Date(now.getTime() + 8 * WEEK);
-  const [next4Weeks, next8Weeks] = await Promise.all([
-    Patient.countDocuments({ edd: { $gte: now, $lte: in4 } }),
-    Patient.countDocuments({ edd: { $gte: now, $lte: in8 } }),
-  ]);
 
   items.sort((a, b) => Number(b.needsReorder) - Number(a.needsReorder) || b.predictedDemand - a.predictedDemand);
   return {

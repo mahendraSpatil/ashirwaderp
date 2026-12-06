@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import mongoose from 'mongoose';
 import crypto from 'crypto';
 import { Patient } from '../models/Patient.js';
 import { requireRole } from '../middleware/auth.js';
@@ -18,6 +19,16 @@ function getPatientFilter(param) {
 }
 
 const normHash = (h) => (h ? '0x' + String(h).toLowerCase().replace(/^0x/, '') : '');
+
+/**
+ * Save a patient and write its ledger block in the same round trip. Validation runs first
+ * (in memory), so the ledger never records a change that the database would reject.
+ */
+async function saveWithEvent(req, patient, event, ...extra) {
+  await patient.validate();
+  const [, block] = await Promise.all([patient.save(), event ? logEvent(req, event) : null, ...extra]);
+  return block;
+}
 
 function applyRisk(patient, nurseLevel) {
   const risk = assessRisk(patient, nurseLevel);
@@ -78,8 +89,7 @@ router.post('/', requireRole(...CLINICAL), async (req, res) => {
       });
     }
 
-    await patient.save();
-    await logEvent(req, {
+    await saveWithEvent(req, patient, {
       action: `New patient registered — ${patient.name} (${patient.upid}), risk ${patient.riskLevel}`,
       category: 'triage',
       entityType: 'patient',
@@ -126,8 +136,7 @@ async function recordVitals(req, patient, body) {
     riskFlag: risk.level,
     recordedBy: req.user.name,
   });
-  await patient.save();
-  await logEvent(req, {
+  await saveWithEvent(req, patient, {
     action: `Patient triaged — ${patient.name} (${patient.upid}), BP ${patient.bp}, FHR ${patient.fetalHeartRate}, risk ${risk.level}`,
     category: 'triage',
     entityType: 'patient',
@@ -174,22 +183,14 @@ router.post('/:id/documents', requireRole(...CLINICAL), async (req, res) => {
     }
 
     // File bytes live in their own collection; the patient record only keeps a reference.
-    const file = parsed
-      ? await DocumentFile.create({
-          patient: patient._id,
-          name: req.body.name,
-          contentType: parsed.contentType,
-          size: parsed.bytes.length,
-          sha256: hash,
-          data: parsed.bytes,
-        })
-      : null;
-
+    // The id is chosen up front so the file, the patient and the ledger block are all written
+    // in one round trip.
+    const fileId = parsed ? new mongoose.Types.ObjectId() : undefined;
     const newDoc = {
       name: req.body.name || 'Document.pdf',
       type: req.body.type || 'PCPNDT Record',
       hash,
-      fileId: file?._id,
+      fileId,
       contentType: parsed?.contentType,
       size: parsed?.bytes.length,
       verified: Boolean(serverHash),
@@ -198,15 +199,29 @@ router.post('/:id/documents', requireRole(...CLINICAL), async (req, res) => {
     };
 
     patient.documents.push(newDoc);
-    await patient.save();
     const saved = patient.documents[patient.documents.length - 1];
-    await logEvent(req, {
-      action: `PCPNDT document uploaded — ${newDoc.name} for ${patient.name} (${patient.upid}), SHA-256 ${hash.slice(0, 18)}…`,
-      category: 'imaging',
-      entityType: 'document',
-      entityId: saved._id,
-      data: { upid: patient.upid, documentId: String(saved._id), name: newDoc.name, sha256: hash },
-    });
+    await saveWithEvent(
+      req,
+      patient,
+      {
+        action: `PCPNDT document uploaded — ${newDoc.name} for ${patient.name} (${patient.upid}), SHA-256 ${hash.slice(0, 18)}…`,
+        category: 'imaging',
+        entityType: 'document',
+        entityId: saved._id,
+        data: { upid: patient.upid, documentId: String(saved._id), name: newDoc.name, sha256: hash },
+      },
+      parsed
+        ? DocumentFile.create({
+            _id: fileId,
+            patient: patient._id,
+            name: req.body.name,
+            contentType: parsed.contentType,
+            size: parsed.bytes.length,
+            sha256: hash,
+            data: parsed.bytes,
+          })
+        : null
+    );
     res.status(201).json(lightPatient(patient));
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -274,24 +289,25 @@ router.put('/:id', requireRole(...CLINICAL), async (req, res) => {
       await recordVitals(req, patient, { bp, weight, fetalHeartRate, riskLevel: riskLevel || riskFlag });
     } else {
       if (riskLevel) applyRisk(patient, riskLevel);
-      await patient.save();
+      let event = null;
       if (rest.status && rest.status !== previousStatus) {
-        await logEvent(req, {
+        event = {
           action: `Patient ${patient.name} (${patient.upid}) moved to ${rest.status.replace('_', ' ')}`,
           category: 'triage',
           entityType: 'patient',
           entityId: patient._id,
           data: { upid: patient.upid, from: previousStatus, to: rest.status },
-        });
+        };
       } else if (rest.notes !== undefined) {
-        await logEvent(req, {
+        event = {
           action: `Clinical notes updated — ${patient.name} (${patient.upid})`,
           category: 'triage',
           entityType: 'patient',
           entityId: patient._id,
           data: { upid: patient.upid, notesSha256: '0x' + crypto.createHash('sha256').update(String(rest.notes)).digest('hex') },
-        });
+        };
       }
+      await saveWithEvent(req, patient, event);
     }
 
     res.json(lightPatient(patient));

@@ -24,6 +24,7 @@ export async function stopDb() {
 
 export async function clearDb() {
   (await import('../services/forecast.js')).invalidateForecastCache();
+  (await import('../services/ledger.js')).resetLedgerHead();
   const collections = await mongoose.connection.db.collections();
   for (const c of collections) await c.deleteMany({});
 }

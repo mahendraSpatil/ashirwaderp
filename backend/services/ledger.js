@@ -42,21 +42,41 @@ export function computeBlockHash(block) {
   );
 }
 
+// The chain head (last block number + hash) is kept in memory so an append costs one database
+// round trip instead of two. Appends from this server run one at a time through a queue; if another
+// process wrote a block meanwhile, the unique index rejects ours and the head is re-read.
+let head = null; // { blockNumber, hash } | null when unknown
+let queue = Promise.resolve();
+
+export function resetLedgerHead() {
+  head = null;
+}
+
+async function readHead() {
+  const last = await AuditLog.findOne().sort({ blockNumber: -1 }).select('blockNumber hash').lean();
+  return last ? { blockNumber: last.blockNumber, hash: last.hash } : { blockNumber: 0, hash: GENESIS_HASH };
+}
+
 /**
- * Append a block to the ledger. Retries if two requests race for the same block number
- * (the unique index on blockNumber guarantees the chain can never fork).
+ * Append a block to the ledger. The unique index on blockNumber guarantees the chain can never fork.
  */
-export async function appendBlock({ action, actor, actorId, category = 'system', entityType, entityId, data = {} }) {
+export function appendBlock(event) {
+  const run = queue.then(() => appendNow(event));
+  queue = run.catch(() => {}); // keep the queue going after a failure
+  return run;
+}
+
+async function appendNow({ action, actor, actorId, category = 'system', entityType, entityId, data = {} }) {
   if (!action || !actor) throw new Error('action and actor are required');
   if (!CATEGORIES.includes(category)) throw new Error(`Invalid category: ${category}`);
   const cleanData = JSON.parse(JSON.stringify(data ?? {}));
   const dataHash = sha256(canonicalJson(cleanData));
 
   for (let attempt = 0; attempt < 8; attempt++) {
-    const last = await AuditLog.findOne().sort({ blockNumber: -1 }).lean();
+    if (!head) head = await readHead();
     const block = {
       version: 2,
-      blockNumber: last ? last.blockNumber + 1 : 1,
+      blockNumber: head.blockNumber + 1,
       timestamp: new Date(),
       action: String(action),
       actor: String(actor),
@@ -66,13 +86,16 @@ export async function appendBlock({ action, actor, actorId, category = 'system',
       entityId: entityId ? String(entityId) : undefined,
       data: cleanData,
       dataHash,
-      previousHash: last ? last.hash : GENESIS_HASH,
+      previousHash: head.hash,
     };
     block.hash = computeBlockHash(block);
     try {
-      return await AuditLog.create(block);
+      const saved = await AuditLog.create(block);
+      head = { blockNumber: saved.blockNumber, hash: saved.hash };
+      return saved;
     } catch (err) {
-      if (err?.code === 11000) continue; // another writer took this block number — retry
+      head = null; // someone else moved the chain (or the write failed) — re-read before retrying
+      if (err?.code === 11000) continue;
       throw err;
     }
   }

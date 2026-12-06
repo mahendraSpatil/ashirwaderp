@@ -3,6 +3,8 @@ import crypto from 'crypto';
 import mongoose from 'mongoose';
 import { Prescription } from '../models/Prescription.js';
 import { PharmacyRevenue } from '../models/Finance.js';
+import { StockMovement } from '../models/StockMovement.js';
+import { invalidateForecastCache } from '../services/forecast.js';
 import { requireRole } from '../middleware/auth.js';
 import { deductFifo, StockError } from '../services/stock.js';
 import { logEvent } from '../services/events.js';
@@ -25,7 +27,21 @@ router.get('/', async (req, res) => {
 router.post('/', requireRole('doctor', 'admin'), async (req, res) => {
   try {
     const { patientId, patientName, upid, medicineName, dosage, instructions } = req.body;
+    if (!patientId || !patientName || !upid || !medicineName || !dosage) {
+      return res.status(400).json({ error: 'patientId, patientName, upid, medicineName and dosage are required' });
+    }
+    // Write the ledger block first so the prescription is created once, already carrying its
+    // block hash (two database round trips instead of three).
+    const _id = new mongoose.Types.ObjectId();
+    const block = await logEvent(req, {
+      action: `E-Rx sent to pharmacy — ${medicineName} (${dosage}) for ${patientName} (${upid})`,
+      category: 'prescription',
+      entityType: 'prescription',
+      entityId: _id,
+      data: { upid, medicineName, dosage, instructions: instructions || '' },
+    });
     const rx = await Prescription.create({
+      _id,
       patientId,
       patientName,
       upid,
@@ -34,18 +50,8 @@ router.post('/', requireRole('doctor', 'admin'), async (req, res) => {
       instructions,
       status: 'Pending',
       prescribedBy: req.user.name,
+      blockHash: block?.hash,
     });
-    const block = await logEvent(req, {
-      action: `E-Rx sent to pharmacy — ${rx.medicineName} (${rx.dosage}) for ${rx.patientName} (${rx.upid})`,
-      category: 'prescription',
-      entityType: 'prescription',
-      entityId: rx._id,
-      data: { upid: rx.upid, medicineName: rx.medicineName, dosage: rx.dosage, instructions: rx.instructions || '' },
-    });
-    if (block) {
-      rx.blockHash = block.hash;
-      await rx.save();
-    }
     res.status(201).json(rx);
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -75,14 +81,16 @@ router.patch('/:id/advance', requireRole('pharmacist', 'admin'), async (req, res
     if (rx.status === 'Pending') {
       rx.status = 'Approved_Pending_Payment';
       rx.approvedBy = req.user.name;
-      await rx.save();
-      await logEvent(req, {
-        action: `E-Rx approved — ${rx.medicineName} for ${rx.patientName} (${rx.upid}), waiting for payment`,
-        category: 'prescription',
-        entityType: 'prescription',
-        entityId: rx._id,
-        data: { upid: rx.upid, status: rx.status },
-      });
+      await Promise.all([
+        rx.save(),
+        logEvent(req, {
+          action: `E-Rx approved — ${rx.medicineName} for ${rx.patientName} (${rx.upid}), waiting for payment`,
+          category: 'prescription',
+          entityType: 'prescription',
+          entityId: rx._id,
+          data: { upid: rx.upid, status: rx.status },
+        }),
+      ]);
       return res.json(rx);
     }
 
@@ -90,7 +98,13 @@ router.patch('/:id/advance', requireRole('pharmacist', 'admin'), async (req, res
       const qty = Number(req.body.dispenseQuantity);
       let dispense = null;
       if (qty > 0) {
-        dispense = await deductFifo({ medicineName: rx.medicineName, quantity: qty, prescriptionId: rx._id, by: req.user.name });
+        dispense = await deductFifo({
+          medicineName: rx.medicineName,
+          quantity: qty,
+          prescriptionId: rx._id,
+          by: req.user.name,
+          deferMovements: true,
+        });
       }
       const amount = dispense ? dispense.batches.reduce((s, b) => s + b.taken * (b.rate || 0), 0) : 0;
       const billId = `BILL-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
@@ -102,27 +116,32 @@ router.patch('/:id/advance', requireRole('pharmacist', 'admin'), async (req, res
       rx.dispensedBatches = dispense?.batches || [];
       rx.billId = billId;
       rx.billAmount = amount;
-      await rx.save();
 
-      const revenue = await PharmacyRevenue.create({
-        billId,
-        patientId: rx.upid,
-        items: `${rx.medicineName} (${rx.dispensedQuantity})`,
-        quantity: rx.dispensedQuantity,
-        amount,
-        paymentMethod,
-        category: 'Prescription Sales',
-        prescription: rx._id,
-        recordedBy: req.user.name,
-      });
-
-      await logEvent(req, {
-        action: `Paid & dispensed — ${rx.dispensedQuantity} × ${rx.medicineName} for ${rx.patientName} (${rx.upid}), bill ${billId} ₹${amount}`,
-        category: 'payment',
-        entityType: 'prescription',
-        entityId: rx._id,
-        data: { upid: rx.upid, billId, amount, paymentMethod, batches: rx.dispensedBatches.map((b) => ({ batchId: b.batchId, taken: b.taken })) },
-      });
+      // Stock is already deducted; the remaining writes don't depend on each other,
+      // so they go to the database together (one round trip instead of four).
+      const [, revenue] = await Promise.all([
+        rx.save(),
+        PharmacyRevenue.create({
+          billId,
+          patientId: rx.upid,
+          items: `${rx.medicineName} (${rx.dispensedQuantity})`,
+          quantity: rx.dispensedQuantity,
+          amount,
+          paymentMethod,
+          category: 'Prescription Sales',
+          prescription: rx._id,
+          recordedBy: req.user.name,
+        }),
+        dispense?.movements?.length ? StockMovement.insertMany(dispense.movements) : null,
+        logEvent(req, {
+          action: `Paid & dispensed — ${rx.dispensedQuantity} × ${rx.medicineName} for ${rx.patientName} (${rx.upid}), bill ${billId} ₹${amount}`,
+          category: 'payment',
+          entityType: 'prescription',
+          entityId: rx._id,
+          data: { upid: rx.upid, billId, amount, paymentMethod, batches: rx.dispensedBatches.map((b) => ({ batchId: b.batchId, taken: b.taken })) },
+        }),
+      ]);
+      invalidateForecastCache();
       return res.json({ ...rx.toObject(), bill: revenue });
     }
 

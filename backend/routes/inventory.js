@@ -17,9 +17,13 @@ const memoryBatches = [];
 router.get('/', async (_req, res) => {
   try {
     if (!dbReady()) return res.json(memoryBatches.filter((b) => b.quantity > 0));
-    const batches = await Batch.find({ quantity: { $gt: 0 } })
-      .populate('medicine')
-      .sort({ expiryDate: 1 });
+    // One aggregation instead of find + populate (two round trips)
+    const batches = await Batch.aggregate([
+      { $match: { quantity: { $gt: 0 } } },
+      { $sort: { expiryDate: 1 } },
+      { $lookup: { from: Medicine.collection.name, localField: 'medicine', foreignField: '_id', as: 'medicine' } },
+      { $unwind: { path: '$medicine', preserveNullAndEmptyArrays: true } },
+    ]);
     res.json(batches);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -110,24 +114,25 @@ router.post('/add', requireRole(...STOCK_ROLES), async (req, res) => {
       });
     }
 
-    await recordMovement({
-      medicine: medicine._id,
-      medicineName: medicine.medicineName,
-      batch: savedBatch._id,
-      batchId: cleanBatchId,
-      type: 'receive',
-      quantity: numQty,
-      by: req.user.name,
-    });
-    await logEvent(req, {
-      action: `Stock received — ${numQty} × ${medicine.medicineName}, batch ${cleanBatchId} (exp ${expDate.toISOString().slice(0, 10)})`,
-      category: 'inventory',
-      entityType: 'batch',
-      entityId: savedBatch._id,
-      data: { medicine: medicine.medicineName, batchId: cleanBatchId, quantity: numQty, expiryDate: expDate.toISOString(), supplier },
-    });
-
-    const populated = await Batch.findById(savedBatch._id).populate('medicine');
+    const [, , populated] = await Promise.all([
+      recordMovement({
+        medicine: medicine._id,
+        medicineName: medicine.medicineName,
+        batch: savedBatch._id,
+        batchId: cleanBatchId,
+        type: 'receive',
+        quantity: numQty,
+        by: req.user.name,
+      }),
+      logEvent(req, {
+        action: `Stock received — ${numQty} × ${medicine.medicineName}, batch ${cleanBatchId} (exp ${expDate.toISOString().slice(0, 10)})`,
+        category: 'inventory',
+        entityType: 'batch',
+        entityId: savedBatch._id,
+        data: { medicine: medicine.medicineName, batchId: cleanBatchId, quantity: numQty, expiryDate: expDate.toISOString(), supplier },
+      }),
+      Batch.findById(savedBatch._id).populate('medicine'),
+    ]);
     return res.status(201).json({
       success: true,
       message: `Stock batch ${cleanBatchId} for ${cleanMedName} added successfully`,
