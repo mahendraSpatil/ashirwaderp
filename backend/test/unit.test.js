@@ -65,3 +65,16 @@ test('risk engine escalates with reasons and respects the nurse floor', () => {
   assert.equal(assessRisk({ bp: '118/76' }, 'High').level, 'High');
   assert.equal(assessRisk({ bp: '--/--', fetalHeartRate: '--' }).reasons.length, 0);
 });
+
+test('CORS allows the configured site and its preview builds, nothing else', async () => {
+  process.env.FRONTEND_URL = 'https://ashirwad-erp.pages.dev';
+  const { createApp } = await import('../app.js');
+  const { default: request } = await import('supertest');
+  const app = createApp();
+  const pre = (origin) => request(app).options('/api/health').set('Origin', origin).set('Access-Control-Request-Method', 'GET');
+  assert.equal((await pre('https://ashirwad-erp.pages.dev')).headers['access-control-allow-origin'], 'https://ashirwad-erp.pages.dev');
+  assert.equal((await pre('https://3f2a1b.ashirwad-erp.pages.dev')).headers['access-control-allow-origin'], 'https://3f2a1b.ashirwad-erp.pages.dev');
+  assert.equal((await pre('https://evil-ashirwad-erp.pages.dev')).headers['access-control-allow-origin'], undefined);
+  assert.equal((await pre('https://example.com')).headers['access-control-allow-origin'], undefined);
+  delete process.env.FRONTEND_URL;
+});

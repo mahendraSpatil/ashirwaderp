@@ -12,22 +12,40 @@ import { requireAuth } from './middleware/auth.js';
 export function createApp() {
   const app = express();
 
-  const allowedOrigins = [
-    'http://localhost:5173',
-    'http://localhost:3000',
-    process.env.FRONTEND_URL,
-  ].filter(Boolean);
+  // FRONTEND_URL may list several sites, comma-separated (e.g. the Cloudflare Pages address).
+  // Preview builds on a subdomain of an allowed site (abc123.ashirwad-erp.pages.dev) are allowed too.
+  const frontends = String(process.env.FRONTEND_URL || '')
+    .split(',')
+    .map((u) => u.trim().replace(/\/$/, ''))
+    .filter(Boolean);
+  const allowedOrigins = ['http://localhost:5173', 'http://localhost:3000', 'http://localhost:4173', ...frontends];
+  const allowedHosts = frontends.map((u) => {
+    try {
+      return new URL(u).host;
+    } catch {
+      return null;
+    }
+  }).filter(Boolean);
+
+  const isAllowed = (origin) => {
+    if (allowedOrigins.includes(origin)) return true;
+    let host;
+    try {
+      host = new URL(origin).host;
+    } catch {
+      return false;
+    }
+    if (allowedHosts.some((h) => host.endsWith('.' + h))) return true;
+    return host.endsWith('.vercel.app'); // old deployment, kept until it is switched off
+  };
 
   app.use(
     cors({
       origin: (origin, callback) => {
         // Allow requests with no origin (Render health checks, curl, etc.)
         if (!origin) return callback(null, true);
-        if (allowedOrigins.includes(origin) || origin.endsWith('.vercel.app')) {
-          callback(null, true);
-        } else {
-          callback(new Error('Not allowed by CORS'));
-        }
+        if (isAllowed(origin)) callback(null, true);
+        else callback(new Error('Not allowed by CORS'));
       },
       credentials: true,
     })

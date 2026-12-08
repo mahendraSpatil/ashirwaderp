@@ -1,0 +1,4 @@
+# Cloudflare Pages response headers.
+# Files in /assets have a content hash in their name, so browsers can keep them forever.
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
